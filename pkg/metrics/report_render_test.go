@@ -264,11 +264,12 @@ func TestCronBreakdownAllShown(t *testing.T) {
 			t.Errorf("cron分链缺 %s: %q", n, cronLine)
 		}
 	}
-	// 非cron：仍top3
+	// 非cron：也全展示（有请求的分链都是排障线索，不再top3截断）
 	otherLine := renderDurationLine("Redis", agg, 30, byLabel)
-	cnt := strings.Count(otherLine, "Task=")
-	if cnt != 3 {
-		t.Errorf("非cron应top3, got %d: %q", cnt, otherLine)
+	for _, n := range names {
+		if !strings.Contains(otherLine, n) {
+			t.Errorf("非cron分链也应全展示, 缺 %s: %q", n, otherLine)
+		}
 	}
 }
 

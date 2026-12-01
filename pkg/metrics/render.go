@@ -551,13 +551,20 @@ func renderDurationLine(label string, agg *DurationAgg, sec float64, breakdown m
 	return line + renderBreakdown(breakdown)
 }
 
+// maxBreakdownItems 分链展示防御上限——正常业务远达不到，
+// 仅防指标 label 异常高基数时刷屏（拆分推送兜底长度）。
+const maxBreakdownItems = 200
+
 // renderBreakdown 分链下钻：label 维度的耗时分解（如网关 api/notify 两条链、
 // 副本维度的转发耗时）——聚合 P99 会把多条链混在一起，慢链被快链稀释后看不见。
 //
-// 显示条件：2~6 个 label 组合（1 个无信息量；>6 太细，聚合已够且刷屏），
-// 按 P99 降序取 top3（最慢的链是运维最关心的）。
+// 显示条件：≥2 个 label 组合（1 个无信息量），按 P99 降序【全部展示】。
+// 【大厂标准】有请求的分链就是排障线索，截掉 = 丢失信息——
+// 实测 HTTP 两个接口、RabbitMQ 三个 Exchange 都被 top3 截掉过。
+// 报告过长由 PushToWebhook 自动拆分多条（不再靠截断控制长度）。
+// 仅保留 maxBreakdownItems 防御性上限，避免指标异常高基数刷屏。
 func renderBreakdown(byLabel map[string]*DurationAgg, maxItems ...int) string {
-	limit := 3 // 默认 top3（最慢的链是运维最关心的）
+	limit := maxBreakdownItems // 默认全展示（防御上限200）
 	if len(maxItems) > 0 && maxItems[0] > 0 {
 		limit = maxItems[0]
 	}
@@ -583,12 +590,7 @@ func renderBreakdown(byLabel map[string]*DurationAgg, maxItems ...int) string {
 		mergeDurationAgg(dst, agg)
 	}
 	n := len(merged)
-	// 门槛跟 limit 走：cron 全展示时允许更多链（如 5 个定时任务）
-	maxGroup := 6
-	if limit > maxGroup {
-		maxGroup = limit
-	}
-	if n < 2 || n > maxGroup {
+	if n < 2 {
 		return ""
 	}
 	type kv struct {

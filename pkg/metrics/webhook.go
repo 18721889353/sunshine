@@ -69,6 +69,103 @@ type webhookPayload struct {
 // PushToWebhookWithMentions 推送文本并 @ 指定成员（企微 userid 列表，如 ["zhangsan", "@all"]）。
 // mentions 为空时行为与 PushToWebhook 完全一致。
 func PushToWebhookWithMentions(ctx context.Context, webhookURL, content string, mentions []string) error {
+	// 报告完整送达：超长时按行边界拆成多条（每条带 i/N 标识），
+	// 不再静默截断——截断会丢失末尾关键上下文（如 goroutine/堆内存），
+	// 值班人看到半截报告无法排障。ments 只挂最后一条避免重复 @。
+	parts := splitReport(content, maxContentLen)
+	for i, part := range parts {
+		last := i == len(parts)-1
+		var partMentions []string
+		if last {
+			partMentions = mentions
+		}
+		if err := pushSingle(ctx, webhookURL, part, partMentions); err != nil {
+			return fmt.Errorf("推送第 %d/%d 条失败: %w", i+1, len(parts), err)
+		}
+	}
+	return nil
+}
+
+// splitReport 按行边界把报告拆成多条，每片 ≤ maxBytes（含 i/N 标识前缀）。
+// 【大厂标准】不切断 UTF-8 字符、不切断行——半行内容比没有更糟。
+func splitReport(content string, maxBytes int) []string {
+	if len(content) <= maxBytes {
+		return []string{content}
+	}
+	lines := strings.Split(content, "\n")
+	// 预留标识前缀空间："📊 指标报告 (99/99)\n" 约 40 字节
+	const headerReserve = 64
+	budget := maxBytes - headerReserve
+	var parts [][]string
+	var cur []string
+	curLen := 0
+	for _, line := range lines {
+		lineLen := len(line) + 1 // +1 for \n
+		// 单行超限（极端长 label）：按字节硬切（truncateUTF8 保字符完整）
+		if lineLen > budget {
+			if len(cur) > 0 {
+				parts = append(parts, cur)
+				cur, curLen = nil, 0
+			}
+			for len(line) > budget {
+				parts = append(parts, []string{truncateUTF8(line, budget)})
+				line = ""
+			}
+			continue
+		}
+		if curLen+lineLen > budget && len(cur) > 0 {
+			parts = append(parts, cur)
+			cur, curLen = nil, 0
+		}
+		cur = append(cur, line)
+		curLen += lineLen
+	}
+	if len(cur) > 0 {
+		parts = append(parts, cur)
+	}
+	if len(parts) <= 1 {
+		return []string{content}
+	}
+	total := len(parts)
+	out := make([]string, 0, total)
+	for i, p := range parts {
+		body := strings.Join(p, "\n")
+		// 【格式统一】第1条正文已含完整标题（📊 xxx 指标报告 · 窗口 · host），
+		// 只在标题行内插入 (i/N)，不另起一行——否则双标题（实测踩坑）。
+		// 第2+条无标题（按行切分后落在中间），补一个同格式标题行带"续"。
+		if i == 0 {
+			if idx := strings.IndexByte(body, '\n'); idx > 0 {
+				body = fmt.Sprintf("%s (%d/%d)%s", body[:idx], i+1, total, body[idx:])
+			}
+		} else {
+			// 从第1片提取标题模板（应用名/host），保持三条标题一致
+			title := reportTitle(parts[0])
+			if title == "" {
+				title = "📊 指标报告"
+			}
+			body = fmt.Sprintf("%s (%d/%d) 续%s%s", title, i+1, total, "\n", body)
+		}
+		out = append(out, body)
+	}
+	return out
+}
+
+// reportTitle 从报告首行提取标题（如 "📊 fuliApiGo 指标报告 · 近5分钟 · VM-240-7-centos"）
+// 用于拆分后第2+条的标题行，保持三条格式一致。
+func reportTitle(firstPart []string) string {
+	if len(firstPart) == 0 {
+		return ""
+	}
+	line := firstPart[0]
+	// 去掉可能已有的 (i/N) 标识
+	if i := strings.Index(line, " ("); i > 0 {
+		return line[:i]
+	}
+	return line
+}
+
+// pushSingle 推送单条文本（原始逻辑，含 errcode 校验）。
+func pushSingle(ctx context.Context, webhookURL, content string, mentions []string) error {
 	var text struct {
 		Content       string   `json:"content"`
 		MentionedList []string `json:"mentioned_list,omitempty"`

@@ -251,13 +251,14 @@ func TestRenderBreakdown(t *testing.T) {
 	if got := renderBreakdown(map[string]*DurationAgg{"entry=api": {Count: 1, Bounds: []float64{1}, Counts: []uint64{1}}}); got != "" {
 		t.Errorf("单链不应显示分链, got %q", got)
 	}
-	// 超过 6 链太细：不显示
+	// 多链（>6）：全展示（有请求的分链都是排障线索，拆分推送兜底长度）
 	many := map[string]*DurationAgg{}
 	for _, k := range []string{"a", "b", "c", "d", "e", "f", "g"} {
 		many["entry="+k] = &DurationAgg{Count: 1, Bounds: []float64{1}, Counts: []uint64{1}}
 	}
-	if got := renderBreakdown(many); got != "" {
-		t.Errorf(">6 链不应显示, got %q", got)
+	got = renderBreakdown(many)
+	if !strings.Contains(got, "g=") || !strings.Contains(got, "a=") {
+		t.Errorf("多链应全展示, got %q", got)
 	}
 
 	// 空/无样本
