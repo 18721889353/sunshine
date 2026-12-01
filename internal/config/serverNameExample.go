@@ -379,7 +379,7 @@ type LimitRules struct {
 type GaugeAbove struct {
 	DBPoolInUseConnections   int `yaml:"db_pool_in_use_connections" json:"db_pool_in_use_connections"`
 	GoGoroutines             int `yaml:"go_goroutines" json:"go_goroutines"`
-	GoMemstatsHeapAllocBytes int `yaml:"go_memstats_heap_alloc_bytes" json:"go_memstats_heap_alloc_bytes"`
+	GoMemstatsHeapAllocBytes int `yaml:"go_memstats_alloc_bytes" json:"go_memstats_alloc_bytes"`
 	GogroutinePoolWaiting    int `yaml:"gogroutine_pool_waiting" json:"gogroutine_pool_waiting"`
 	RabbitmqQueueMessages    int `yaml:"rabbitmq_queue_messages" json:"rabbitmq_queue_messages"`
 	RedisPoolTotalConns      int `yaml:"redis_pool_total_conns" json:"redis_pool_total_conns"`

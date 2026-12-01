@@ -181,3 +181,23 @@ func TestGaugeFormatConsistency(t *testing.T) {
 		t.Errorf("多label指标行也应显示120.50, got:/n%s", rep2)
 	}
 }
+
+// TestGaugeThresholdTextUnit 阈值显示须与指标值单位一致——
+// 堆内存 1GB 阈值原显示"阈值 1073741824"，指标行却显示"26.5MB"，同报告单位打架。
+func TestGaugeThresholdTextUnit(t *testing.T) {
+	th := DiagnosisThresholds{GaugeAbove: map[string]float64{
+		"go_memstats_alloc_bytes": 1073741824,
+		"go_goroutines":           5000,
+	}}
+	// bytes 指标 → 人类可读
+	spec := componentSpec{label: "堆内存", unit: "bytes"}
+	got := gaugeThresholdText("go_memstats_alloc_bytes", spec, th)
+	if !strings.Contains(got, "GB") || strings.Contains(got, "1073741824") {
+		t.Errorf("bytes阈值应显示GB, got %q", got)
+	}
+	// 普通指标 → 整数
+	got2 := gaugeThresholdText("go_goroutines", componentSpec{label: "goroutine"}, th)
+	if got2 != "阈值 5000" {
+		t.Errorf("普通阈值应显示整数, got %q", got2)
+	}
+}

@@ -334,7 +334,12 @@ func renderQueuesLine(label string, gm map[string]float64) string {
 func gaugeThresholdText(base string, spec componentSpec, th DiagnosisThresholds) string {
 	if th.GaugeAbove != nil {
 		if v, ok := th.GaugeAbove[base]; ok && v > 0 {
-			return fmt.Sprintf("阈值 %.0f", v)
+			// 阈值单位与指标值一致：bytes 指标显示"阈值 1.0GB"而非"阈值 1073741824"
+			// （同报告单位打架会让值班人算半天，实测堆内存踩坑）。
+			if spec.unit == "bytes" {
+				return fmt.Sprintf("阈值 %s", FormatBytes(v))
+			}
+			return fmt.Sprintf("阈值 %s", formatGaugeValue(v))
 		}
 	}
 	if spec.gaugeRule != nil {

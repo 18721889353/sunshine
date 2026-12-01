@@ -91,6 +91,18 @@ type DiagnosisThresholds struct {
 	MinSamples uint64
 	// GaugeAbove Gauge 阈值告警规则：key=指标名（base），value=above 阈值。
 	// 配置的阈值【覆盖】componentSpecs 内置默认值；未配置的指标用内置值。
+	//
+	// 【配置规则（应用 yml 应据此推导阈值，勿拍脑袋写魔法数字）】
+	//   ① 池类（有容量配置，如 DB/Redis 连接池）：阈值 = 容量 × 80%
+	//      —— 80% 为泄漏早期信号，留 20% 余量给突发；容量变更时阈值同步调整。
+	//   ② 排队/积压类（队列长度）：固定小值——排队本身即饱和信号，与池容量无关。
+	//   ③ 进程类（goroutine/内存）：阈值 = 常态基线 × 3~5 倍
+	//      —— 基线取稳定运行 P50，倍数留突发余量又能发现泄漏。
+	//   【单位约定】本结构用字节（与 Prometheus 原始单位一致）。
+	//   bytes 类指标（如 go_memstats_alloc_bytes）若配置用 MB，
+	//   由应用层读 yml 时 ×1024×1024 转换后再传入（转换属配置层职责，非框架层）。
+	//   key 必须与 componentSpecs 指标名一致，否则阈值静默失效
+	//   （IsKnownGaugeKey 供启动校验）。
 	// map 使 DiagnosisThresholds 不可比较（不能用 != 判断零值），
 	// 配置层需用显式字段判断，见 internal/config.buildThresholds。
 	GaugeAbove map[string]float64

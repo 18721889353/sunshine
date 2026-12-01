@@ -40,6 +40,10 @@ func StartMetricsReporter(opts ...pkgmetrics.ReporterOption) {
 		return
 	}
 
+	// 配置防御：gaugeAbove key 必须匹配已知指标，否则阈值静默失效
+	// （曾实测 heap_alloc_bytes vs alloc_bytes 不匹配，1GB 阈值完全不生效）
+	validateGaugeKeys(cfg.Metrics.GaugeAbove)
+
 	all := buildReporterOptions(cfg.Metrics)
 	// 按 yml 启用的配置段过滤报告指标（配置了的组件都展示，含零值）
 	if comps := detectEnabledComponents(cfg); len(comps) > 0 {
@@ -86,6 +90,31 @@ func logReportDisabled(reason string) {
 // 优雅关闭时调用：不中断正在推送的报告，避免半截消息。
 func StopMetricsReporter() {
 	pkgmetrics.StopReporter()
+}
+
+// validateGaugeKeys 校验 gaugeAbove 配置 key 是否匹配已知指标——
+// 不匹配的 key 阈值永远不会生效（配置了却静默失效是最危险的）。
+// 只 WARN 不阻断：可能用户配置了新增指标，等指标接入后自然生效。
+func validateGaugeKeys(g GaugeAbove) {
+	v := reflect.ValueOf(g)
+	if v.Kind() != reflect.Struct {
+		return
+	}
+	t := reflect.TypeOf(g)
+	for i := 0; i < v.NumField(); i++ {
+		f := v.Field(i)
+		if (f.Kind() != reflect.Float64 && f.Kind() != reflect.Int && f.Kind() != reflect.Int64) || f.IsZero() {
+			continue
+		}
+		key := strings.SplitN(t.Field(i).Tag.Get("yaml"), ",", 2)[0]
+		if key == "" {
+			continue
+		}
+		if !pkgmetrics.IsKnownGaugeKey(key) {
+			logger.WarnWithCtx(context.Background(), "[metrics-report] gaugeAbove key 与已知指标不匹配，阈值将不生效",
+				logger.String("key", key), logger.Any("value", f.Int()))
+		}
+	}
 }
 
 // buildReporterOptions 把配置映射为 ReporterOption。
@@ -182,6 +211,15 @@ func toStringSlice(v []interface{}) []string {
 
 // buildGaugeAbove 把生成的强类型 GaugeAbove struct 转为 map[key]阈值。
 // 用反射遍历 yaml tag：生成器新增指标字段后无需改本函数（零值自动跳过）。
+// gaugeBytesKeys 配置里以 MB 为单位、需转成字节的 Gauge 指标。
+// 配置文件写 MB（如 1024）更易读；框架层用字节（Prometheus 原始单位）。
+var gaugeBytesKeys = map[string]bool{
+	"go_memstats_alloc_bytes": true,
+}
+
+// bytesPerMB 配置 MB → 框架字节的换算系数。
+const bytesPerMB = 1024 * 1024
+
 func buildGaugeAbove(cfg GaugeAbove) map[string]float64 {
 	v := reflect.ValueOf(cfg)
 	if v.Kind() != reflect.Struct || v.NumField() == 0 {
@@ -210,6 +248,10 @@ func buildGaugeAbove(cfg GaugeAbove) map[string]float64 {
 		}
 		if out == nil {
 			out = make(map[string]float64)
+		}
+		// bytes 类指标：配置用 MB，转成框架层的字节单位
+		if gaugeBytesKeys[key] {
+			val *= bytesPerMB
 		}
 		out[key] = val
 	}

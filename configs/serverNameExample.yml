@@ -148,14 +148,34 @@ metrics:
   latencyP99Critical: 5.0      # P99延迟严重目标(秒), 默认5.0s
   minSamples: 10               # 最小样本数, 默认10(样本太少不诊断防刷告警)
   # Gauge 阈值告警（key=指标名, value=above 阈值）：值超过阈值即告警。
-  # 不填或空对象=用 componentSpecs 内置默认值（不等于关闭告警）
+  # 不填或空对象=用 componentSpecs 内置默认值（不等于关闭告警）。
+  # ═══════════════════════════════════════════════════════════════════════
+  # 【阈值配置规则】阈值必须与真实容量/基线挂钩，勿拍脑袋写魔法数字：
+  #   ① 池类（有容量配置）：阈值 = 容量 × 80%
+  #      80% = 泄漏早期信号，留 20% 余量给突发；容量调整时阈值同步调整。
+  #   ② 排队/积压类：固定小值——排队本身即饱和信号，与池容量无关。
+  #   ③ 进程类：阈值 = 常态基线 × 3~5 倍
+  #      基线取稳定运行 24h 的 P50；倍数留突发余量又能发现泄漏。
+  #   单位：bytes 类指标（堆内存）配置用 MB，框架自动 ×1024×1024 转字节。
+  #   key 必须与实际指标名一致（见 pkg/metrics/render.go componentSpecs），
+  #   不一致会启动 WARN 且阈值静默失效。
+  # ═══════════════════════════════════════════════════════════════════════
   gaugeAbove:
-    db_pool_in_use_connections: 100     # 数据库连接池使用连接数超过100即告警
-    redis_pool_total_conns: 50          # Redis 连接池总连接数超过50即告警（池膨胀=泄漏/配置过大）
-    gogroutine_pool_waiting: 10         # 协程池排队超过10即告警（池饱和=吞吐天花板）
-    go_goroutines: 5000                 # goroutine 总数超过5000即告警（协程泄漏信号）
-    go_memstats_heap_alloc_bytes: 1073741824  # 堆内存超过1GB即告警（内存压力）
-    rabbitmq_queue_messages: 1000       # 队列积压超过1000即告警（下游跟不上）
+    # ① 池类：= database.mysql.maxOpenConns × 80%
+    #    示例容量400 → 320；请按本应用 yml 的实际 maxOpenConns 换算
+    db_pool_in_use_connections: 320
+    # ① 池类：= redis.poolSize × 80%
+    #    示例容量1000 → 800；旧值50仅5%容量会误报
+    redis_pool_total_conns: 800
+    # ② 排队类：固定10——排队即饱和，与 goroutine.poolSize 无关
+    gogroutine_pool_waiting: 10
+    # ③ 进程类：常态基线~1680 × 3 ≈ 5000（协程泄漏信号）
+    go_goroutines: 5000
+    # ③ 进程类：常态基线~30MB × 32 ≈ 1024MB（内存压力）
+    #    单位MB；key 必须写 go_memstats_alloc_bytes（实际指标名）
+    go_memstats_alloc_bytes: 1024
+    # ② 积压类：固定1000——单队列积压超1000条即下游跟不上
+    rabbitmq_queue_messages: 1000
     # rabbitmq_connected / es_connected / etcd_connected 走内置 eqZero 规则（掉0即告警），无需在此配置
 
 # 阿里云 SLS 日志服务配置
