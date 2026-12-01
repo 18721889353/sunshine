@@ -28,12 +28,12 @@ func TestRenderReport(t *testing.T) {
 	s.Counters["cache_hit_total"] = map[string]float64{"op=Get": 3800}
 	s.Counters["cache_miss_total"] = map[string]float64{"op=Get": 200}
 
-	text := RenderReport(s, 600*time.Second, "test-host")
+	text := RenderReport(s, 600*time.Second, "test-host", DiagnosisThresholds{})
 
 	if !strings.Contains(text, " sunshine 指标报告") {
 		t.Error("应含报告标题")
 	}
-	if !strings.Contains(text, "【HTTP】") {
+	if !strings.Contains(text, "【HTTP/gRPC】") {
 		t.Error("应含 HTTP 分组")
 	}
 	if !strings.Contains(text, "【数据层】") {
@@ -57,11 +57,11 @@ func TestRenderReport(t *testing.T) {
 
 // TestRenderReport_Empty 空快照不 panic
 func TestRenderReport_Empty(t *testing.T) {
-	text := RenderReport(NewMetricSnapshot(), 600*time.Second, "h")
+	text := RenderReport(NewMetricSnapshot(), 600*time.Second, "h", DiagnosisThresholds{})
 	if text == "" {
 		t.Error("空快照也应有标题")
 	}
-	if RenderReport(nil, 0, "") == "" {
+	if RenderReport(nil, 0, "", DiagnosisThresholds{}) == "" {
 		t.Error("nil 快照应有提示")
 	}
 }
@@ -98,7 +98,7 @@ func TestRenderReport_UnrecognizedCounterGauge(t *testing.T) {
 	// 未注册的 Counter / Gauge
 	s.Counters["brand_new_component_total"] = map[string]float64{"result=ok": 100}
 	s.Gauges["brand_new_gauge"] = map[string]float64{"": 42}
-	text := RenderReport(s, 600*time.Second, "h")
+	text := RenderReport(s, 600*time.Second, "h", DiagnosisThresholds{})
 	if !strings.Contains(text, "【其他】") {
 		t.Error("应有【其他】分组")
 	}
@@ -199,14 +199,14 @@ func TestRenderGaugeLine_MultiLabel(t *testing.T) {
 		"replica=c:80,route=order": 0,
 		"replica=d:80,route=order": 1,
 	}
-	line := renderGaugeLine("upstream_healthy", gm)
+	line := renderGaugeLine("upstream_healthy", gm, "")
 	for _, want := range []string{"a:80=1", "b:80=1", "c:80=0", "d:80=1"} {
 		if !strings.Contains(line, want) {
 			t.Errorf("应含 %q（4 副本全显示）, got %q", want, line)
 		}
 	}
 	// 单值 gauge 行为不变
-	if got := renderGaugeLine("goroutine", map[string]float64{"": 61}); !strings.Contains(got, "61") {
+	if got := renderGaugeLine("goroutine", map[string]float64{"": 61}, ""); !strings.Contains(got, "61") {
 		t.Errorf("单值 gauge 应显示 61, got %q", got)
 	}
 }

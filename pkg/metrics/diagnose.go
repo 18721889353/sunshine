@@ -219,13 +219,13 @@ func DiagnoseWithThresholds(s *MetricSnapshot, th DiagnosisThresholds) Diagnosis
 				if sli.LatencyP99 >= th.P99Critical {
 					d := Diagnosis{Level: DiagnosisCritical,
 						Code: fmt.Sprintf("%s:p99>%.0fs", base, th.P99Critical),
-						Desc: fmt.Sprintf("%s P99 %s（阈值 %.0fs）", componentLabel(base), FormatDuration(sli.LatencyP99), th.P99Critical)}
+						Desc: fmt.Sprintf("%s P99 %s（阈值 %s）", componentLabel(base), FormatDuration(sli.LatencyP99), FormatDuration(th.P99Critical))}
 					worst = worse(worst, d)
 					details = append(details, d.Desc)
 				} else if sli.LatencyP99 >= th.P99Warn {
 					d := Diagnosis{Level: DiagnosisWarn,
 						Code: fmt.Sprintf("%s:p99>%.0fs", base, th.P99Warn),
-						Desc: fmt.Sprintf("%s P99 %s（阈值 %.0fs）", componentLabel(base), FormatDuration(sli.LatencyP99), th.P99Warn)}
+						Desc: fmt.Sprintf("%s P99 %s（阈值 %s）", componentLabel(base), FormatDuration(sli.LatencyP99), FormatDuration(th.P99Warn))}
 					worst = worse(worst, d)
 					details = append(details, d.Desc)
 				}
@@ -330,14 +330,31 @@ func diagnoseGauges(s *MetricSnapshot, th DiagnosisThresholds, worst Diagnosis, 
 				// Code 不含当前值——只表示"哪类异常"，保证 fastCheck 变化检测稳定
 				Code: fmt.Sprintf("%s:gauge-%s", base, rule.kind),
 				// Desc 用中文描述 + 阈值：运维看到告警要知道"超了什么、阈值多少"
-				Desc: fmt.Sprintf("%s %s（当前 %.1f，阈值 %s，%s）", label,
-					gaugeRuleDesc(rule), value, formatGaugeThreshold(rule), key),
+				Desc: fmt.Sprintf("%s %s（当前 %s，阈值 %s%s）", label,
+					gaugeRuleDesc(rule), formatGaugeValue(value), formatGaugeThreshold(rule),
+					formatGaugeKeySuffix(key)),
 			}
 			worst = worse(worst, d)
 			details = append(details, d.Desc)
 		}
 	}
 	return worst, details
+}
+
+// formatGaugeValue Gauge 当前值格式化：整数不带小数（1683 而非 1683.0）。
+func formatGaugeValue(v float64) string {
+	if v == float64(int64(v)) {
+		return fmt.Sprintf("%.0f", v)
+	}
+	return fmt.Sprintf("%.2f", v)
+}
+
+// formatGaugeKeySuffix 多 label 时追加维度后缀；单值/空 key 返回空（避免"，）"多余逗号）。
+func formatGaugeKeySuffix(key string) string {
+	if key == "" {
+		return ""
+	}
+	return "，" + key
 }
 
 // gaugeRuleDesc 把规则类型转成中文告警描述。
@@ -354,7 +371,8 @@ func gaugeRuleDesc(rule *gaugeRule) string {
 // formatGaugeThreshold 输出阈值文案（eqZero 无阈值）。
 func formatGaugeThreshold(rule *gaugeRule) string {
 	if rule.kind == gaugeRuleAbove {
-		return fmt.Sprintf("%.1f", rule.threshold)
+		// 与当前值口径一致（formatGaugeValue 整数不带小数），运维看着统一。
+		return formatGaugeValue(rule.threshold)
 	}
 	return "0"
 }
@@ -407,16 +425,159 @@ func RenderDiagnosis(d Diagnosis) string {
 	return b.String()
 }
 
-// mergeDiagnosisIntoReport 把诊断行插入报告标题后。
-func mergeDiagnosisIntoReport(report string, d Diagnosis) string {
-	line := RenderDiagnosis(d)
+// renderStatusLine 系统状态总结行（大厂标准：一眼看懂系统状况）。
+// 健康态：✅ + 关键指标（QPS/可用性/P99）；异常态：🔴 + 等级 + 主异常 + 原因分析。
+// 原因分析取 Diagnosis.Evidence（支撑信号，如 "502=180,副本摘除=2"）说明异常根因。
+func renderStatusLine(s *MetricSnapshot, sec float64, d Diagnosis) string {
+	// KPI 口径 = 系统【入口流量】（HTTP服务端 + gRPC服务端），
+	// 不含 Redis/定时任务/出站调用——否则"系统 QPS 0.5/P99 246ms"实际是
+	// Redis+定时任务混算，值班人误以为是网关入口性能（曾实测误导）。
+	kpi := renderEntryKPI(s, sec)
+
+	// 样本不足时 KPI 不可信：如 9 个样本全错 → 可用性 0.00%，
+	// 但 MinSamples=10 不诊断（正确），状态行却显示"✅ 正常 · 可用性0.00%"
+	// 会让值班人误判系统全挂（实测 S1 边界场景）。必须显式标注样本不足。
+	if entrySamples := countEntrySamples(s); entrySamples > 0 && entrySamples < DefaultDiagnosisThresholds().MinSamples {
+		kpi += fmt.Sprintf("（样本%d<%d，KPI仅供参考）", entrySamples, DefaultDiagnosisThresholds().MinSamples)
+	}
+
+	// 【关键】状态行必须自洽：异常态时入口 KPI 可能全绿（如 Redis P99 超阈值
+	// 但入口正常），若只显示"⚠️ 警告 · 入口 QPS 4.0 · 可用性100%"会让值班人
+	// 困惑"为什么告警"。异常态追加异常数 + 首要原因，与下方"异常原因"呼应。
+	if d.Level != DiagnosisOK {
+		issueCount := len(d.Details)
+		if issueCount == 0 && d.Desc != "" {
+			issueCount = 1
+		}
+		// 多项异常时在状态行显示首要原因（下方还有完整列表，不重复）；
+		// 单项异常时下方"异常原因"已完整展示，状态行只标数量避免重复。
+		var headline string
+		if issueCount > 1 {
+			headline = d.Desc
+			if headline == "" && len(d.Details) > 0 {
+				headline = d.Details[0]
+			}
+			// 首要原因完整展示，不做截断——长 label（如 city=xxx）含关键定位
+			// 信息，截断会丢失排障线索。企微 2048 字节上限由 PushToWebhook
+			// 统一兜底（truncateUTF8 到 1800 字节），此处无需重复截断。
+		}
+		if headline != "" {
+			return fmt.Sprintf("%s %s · %d项异常 · %s · %s",
+				levelIcon(d.Level), d.Level.String(), issueCount, kpi, headline)
+		}
+		return fmt.Sprintf("%s %s · %d项异常 · %s",
+			levelIcon(d.Level), d.Level.String(), issueCount, kpi)
+	}
+	return fmt.Sprintf("✅ 正常 · %s", kpi)
+}
+
+// levelIcon 等级图标（统一状态行与诊断渲染，避免多处硬编码）。
+func levelIcon(level DiagnosisLevel) string {
+	switch level {
+	case DiagnosisWarn:
+		return "⚠️"
+	case DiagnosisCritical:
+		return "🔴"
+	default:
+		return "✅"
+	}
+}
+
+// countEntrySamples 统计入口样本总数（HTTP服务端 + gRPC服务端）。
+// 与 renderEntryKPI 口径一致，用于判断 KPI 是否可信（样本不足不参与诊断）。
+func countEntrySamples(s *MetricSnapshot) uint64 {
+	var total uint64
+	for name, agg := range s.Durations {
+		if agg == nil {
+			continue
+		}
+		base := metricBase(name)
+		if base == "http_request" || base == "grpc_server_handling" {
+			total += agg.Count
+		}
+	}
+	return total
+}
+
+// renderEntryKPI 系统入口 KPI（HTTP服务端 + gRPC服务端耗时指标）。
+// 只聚合入口指标，排除 Redis/定时任务/出站——口径对齐"系统对外服务能力"。
+func renderEntryKPI(s *MetricSnapshot, sec float64) string {
+	entry := NewMetricSnapshot()
+	var totalCount uint64
+	for name, agg := range s.Durations {
+		if agg == nil {
+			continue
+		}
+		base := metricBase(name)
+		if base != "http_request" && base != "grpc_server_handling" {
+			continue
+		}
+		entry.Durations[name] = agg
+		totalCount += agg.Count
+	}
+	if totalCount == 0 {
+		// 不臆造 QPS 0.0；明确告知"无外部流量"而非"无数据"，
+		// 值班人能区分"系统空载"与"监控断了"。
+		return "无外部流量"
+	}
+	red := ComputeRED(entry, "", sec)
+	sli := ComputeSLI(entry, "", sec)
+	kpi := fmt.Sprintf("入口 QPS %.1f · 可用性 %.2f%%", red.Rate, sli.Availability*100)
+	if red.Duration.P99 > 0 {
+		kpi += fmt.Sprintf(" · P99 %s", FormatMs(red.Duration.P99))
+	}
+	return kpi
+}
+
+// renderCauseAnalysis 异常原因分析：列出所有异常项（指标+阈值）与支撑信号。
+// 与状态行分工：状态行=等级+KPI(一眼看懂)，本行=具体根因(为什么异常)。
+func renderCauseAnalysis(d Diagnosis) string {
+	items := d.Details
+	if len(items) == 0 && d.Level != DiagnosisOK {
+		items = []string{d.Desc}
+	}
+	var b strings.Builder
+	if len(items) > 0 {
+		fmt.Fprintf(&b, "  异常原因（%d）:\n", len(items))
+		for _, item := range items {
+			b.WriteString("    · " + item + "\n")
+		}
+	}
+	if len(d.Evidence) > 0 {
+		fmt.Fprintf(&b, "  信号: %s\n", strings.Join(d.Evidence, "，"))
+	}
+	return b.String()
+}
+
+// mergeDiagnosisIntoReport 把状态总结 + 诊断详情插入报告标题后。
+func mergeDiagnosisIntoReport(report string, d Diagnosis, s *MetricSnapshot, sec float64) string {
+	// 1) 状态总结行（健康度 + 关键指标 + 异常原因）——值班人一眼看懂
+	summary := renderStatusLine(s, sec, d)
+	idx := strings.Index(report, "\n")
+	if idx < 0 {
+		return summary + "\n" + report
+	}
+	report = report[:idx+1] + "  " + summary + "\n" + report[idx+1:]
+
+	// 2) 异常原因分析：状态行只有等级+KPI，这里列出具体异常项（含阈值），
+	//    即"哪个指标异常 → 超了什么阈值"——让运维一眼看到根因。
+	if d.Level == DiagnosisOK && len(d.Evidence) == 0 {
+		return report
+	}
+	line := renderCauseAnalysis(d)
 	if line == "" {
 		return report
 	}
-	// 插入到第一行（标题）之后
-	idx := strings.Index(report, "\n")
+	// 插入到健康摘要之后（重新定位换行，因 report 已被步骤1改写）
+	idx = strings.Index(report, "\n")
 	if idx < 0 {
 		return line + report
 	}
-	return report[:idx+1] + line + report[idx+1:]
+	// 定位到第二个换行（标题 + 摘要之后），把详情插在摘要下方
+	second := strings.Index(report[idx+1:], "\n")
+	if second < 0 {
+		return report + line
+	}
+	pos := idx + 1 + second + 1
+	return report[:pos] + line + report[pos:]
 }

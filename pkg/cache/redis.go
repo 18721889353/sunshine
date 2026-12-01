@@ -299,7 +299,9 @@ func (c *redisCache) MultiGet(ctx context.Context, keys []string, value interfac
 	for index, key := range keys {
 		cacheKey, getErr := BuildCacheKey(c.KeyPrefix, key)
 		if getErr != nil {
-			return fmt.Errorf("BuildCacheKey error: %w, key=%s", err, key)
+			// 必须包 getErr（本次错误）而非外层命名返回值 err（此时为 nil），
+			// 否则 %w 输出 %!w(<nil>) 且丢失真实原因，排障信息错误。
+			return fmt.Errorf("BuildCacheKey error: %w, key=%s", getErr, key)
 		}
 		cacheKeys[index] = cacheKey
 	}

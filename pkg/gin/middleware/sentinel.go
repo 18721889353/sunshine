@@ -293,16 +293,19 @@ func SentinelMiddleware(opts ...SentinelOptions) gin.HandlerFunc {
 			return
 		}
 
-		c.Next()
+		// 【必须 defer】handler panic 时也能释放 entry（对齐 CircuitBreaker）；
+		// 5xx（网关/内网故障）视为失败上报熔断，4xx 属客户端问题不计入。
+		// 原实现委托 sentinel-golang 的 gin 适配器，其 entry.Exit() 从不带错误，
+		// 导致 errorRatio 熔断永远统计不到失败（上游 5xx 不会触发熔断）。
+		defer func() {
+			if c.Writer.Status() >= http.StatusInternalServerError {
+				entry.Exit(base.WithError(fmt.Errorf("upstream/server 5xx status=%d", c.Writer.Status())))
+			} else {
+				entry.Exit()
+			}
+		}()
 
-		// 关键修复：5xx（网关/内网故障）视为失败上报熔断；4xx 属客户端问题不计入，
-		// 避免误伤健康下游。原实现委托 sentinel-golang 的 gin 适配器，其 entry.Exit()
-		// 从不带错误，导致 errorRatio 熔断永远统计不到失败（上游 5xx 不会触发熔断）。
-		if c.Writer.Status() >= http.StatusInternalServerError {
-			entry.Exit(base.WithError(fmt.Errorf("upstream/server 5xx status=%d", c.Writer.Status())))
-		} else {
-			entry.Exit()
-		}
+		c.Next()
 	}
 }
 
@@ -317,6 +320,9 @@ type CircuitBreakerOption func(*circuitBreakerOptions)
 type circuitBreakerOptions struct {
 	degradeHandler func(c *gin.Context)
 	rules          []*circuitbreaker.Rule
+	// resourceExtractor 资源名提取器（默认 resourceName="default"）。
+	// 必须与规则 Resource 一致，否则规则永不匹配、熔断形同虚设。
+	resourceExtractor func(*gin.Context) string
 	// requestFields 拦截时的入参取证扩展点（由业务方注入），仅在拦截发生时调用。
 	requestFields func(*gin.Context) []logger.Field
 }
@@ -327,6 +333,7 @@ type circuitBreakerOptions struct {
 // 最小请求数 10，10 秒统计窗口，50% 错误比例阈值。
 func defaultCircuitBreakerOptions() *circuitBreakerOptions {
 	return &circuitBreakerOptions{
+		resourceExtractor: func(*gin.Context) string { return resourceName },
 		rules: []*circuitbreaker.Rule{
 			{
 				Resource:         resourceName,
@@ -376,6 +383,16 @@ func WithDegradeHandler(handler func(c *gin.Context)) CircuitBreakerOption {
 	}
 }
 
+// WithCircuitBreakerResourceExtractor 设置熔断资源名提取器。
+// 自定义按路由/业务维度熔断时，规则 Resource 需与提取器返回值一致。
+func WithCircuitBreakerResourceExtractor(fn func(*gin.Context) string) CircuitBreakerOption {
+	return func(o *circuitBreakerOptions) {
+		if fn != nil {
+			o.resourceExtractor = fn
+		}
+	}
+}
+
 // WithCircuitBreakerRequestFields 设置熔断中间件的「拦截入参取证」扩展点，
 // 语义与 WithSentinelRequestFields 一致，仅在拦截发生时调用。
 func WithCircuitBreakerRequestFields(fn func(*gin.Context) []logger.Field) CircuitBreakerOption {
@@ -404,7 +421,13 @@ func CircuitBreaker(opts ...CircuitBreakerOption) gin.HandlerFunc {
 
 	return func(c *gin.Context) {
 		start := time.Now()
-		resource := c.FullPath()
+		// 必须用 resourceExtractor（默认 "default"）与规则 Resource 对齐：
+		// 若用 c.FullPath()，资源名是路由模板（404 时为 ""），
+		// 与规则 Resource="default" 永不匹配 → 默认熔断规则形同虚设。
+		resource := resourceName
+		if o.resourceExtractor != nil {
+			resource = o.resourceExtractor(c)
+		}
 		entry, blockErr := sentinel.Entry(resource)
 		if blockErr != nil {
 			pkgmetrics.ObserveSentinelBlock("circuit_breaking")
@@ -431,14 +454,19 @@ func CircuitBreaker(opts ...CircuitBreakerOption) gin.HandlerFunc {
 			return
 		}
 
-		c.Next()
+		// 【必须 defer】c.Next() 内 handler panic 时（Recovery 在外层恢复），
+		// 非 defer 的 entry.Exit 会被跳过 → entry 泄漏、熔断统计失真。
+		// 用 defer 闭包在退出时读 status，保证 panic/正常路径都释放。
+		defer func() {
+			// 5xx（下游故障）视为失败上报熔断；4xx 不计入，避免误伤健康下游。
+			if c.Writer.Status() >= http.StatusInternalServerError {
+				entry.Exit(base.WithError(fmt.Errorf("circuit breaker: 5xx status=%d", c.Writer.Status())))
+			} else {
+				entry.Exit()
+			}
+		}()
 
-		// 5xx（下游故障）视为失败上报熔断；4xx 不计入，避免误伤健康下游。
-		if c.Writer.Status() >= http.StatusInternalServerError {
-			entry.Exit(base.WithError(fmt.Errorf("circuit breaker: 5xx status=%d", c.Writer.Status())))
-		} else {
-			entry.Exit()
-		}
+		c.Next()
 	}
 }
 

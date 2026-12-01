@@ -2,6 +2,7 @@ package kafka
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/IBM/sarama"
@@ -113,14 +114,21 @@ func (h *defaultConsumerHandler) Cleanup(sess sarama.ConsumerGroupSession) error
 }
 
 // ConsumeClaim consumes messages
-func (h *defaultConsumerHandler) ConsumeClaim(sess sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
+func (h *defaultConsumerHandler) ConsumeClaim(sess sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) (err error) {
 	// panic 恢复：不递归调用自身（原实现递归，若 panic 来自业务 handler 会
 	// 再次 panic → 无限递归栈溢出）。改为记指标 + 日志后直接返回，
 	// 由 sarama 的消费组会话机制决定是否重建会话重试。
+	// panic 后必须返回 error：sarama 对 ConsumeClaim 返回 nil 视为 claim
+	// 正常结束，不会重建会话——该分区将静默停止消费，直到下次 rebalance
+	// （无成员变化则永不发生）。返回 error 才会记入 session error 触发重平衡。
+	// 必须用单个 defer：recover 后直接赋给命名返回值 err。
+	// 若拆成"recover 设 panicErr" + "另一 defer 赋 err"，LIFO 会让赋值 defer 先跑
+	// （panicErr 还是 nil）→ err 保持 nil → sarama 视为正常结束 → 分区静默停止。
 	defer func() {
 		if e := recover(); e != nil {
 			observeKafkaPanic("kafka-consume")
 			logger.ErrorWithCtx(h.ctx, "panic occurred while consuming messages, claim aborted", logger.Any("error", e))
+			err = fmt.Errorf("kafka consume claim panic: %v", e)
 		}
 	}()
 
@@ -133,7 +141,9 @@ func (h *defaultConsumerHandler) ConsumeClaim(sess sarama.ConsumerGroupSession, 
 				return nil
 			}
 			if err := h.handleOne(sess, msg); err != nil {
-				// 错误已在 handleOne 内部记录日志 + 指标，这里只保证 errcheck 合规
+				// handleOne 内部已记录日志 + 指标；此处不再处理（保证 errcheck 合规）。
+				// 注意：失败消息必须已 MarkMessage（见 handleOne），
+				// 否则后续成功消息 Commit 会跨过本条导致丢消息。
 				continue
 			}
 		}
@@ -151,11 +161,14 @@ func (h *defaultConsumerHandler) handleOne(sess sarama.ConsumerGroupSession, msg
 
 	err = h.handleMessageFn(msg)
 	markConsumeResult(span, err)
+	// 无论成功失败都 MarkMessage：若失败不标记，后续成功消息 Commit 会
+	// 跨过本条（offset 连续推进）导致本条永久丢失、重启不重投。
+	// 框架不阻塞消费——失败语义（重试/死信/告警）由 handler 自行决定。
+	sess.MarkMessage(msg, "")
 	if err != nil {
 		logger.ErrorWithCtx(h.ctx, "failed to handle message", logger.Err(err))
 		return err
 	}
-	sess.MarkMessage(msg, "")
 	if !h.autoCommitEnable {
 		sess.Commit()
 	}

@@ -13,8 +13,11 @@ import (
 // ---------------------------------- client interceptor ----------------------------------
 
 var (
-	// default error code for triggering a retry
-	defaultErrCodes = []codes.Code{codes.Internal}
+	// default error codes for triggering a retry.
+	// 必须包含 Internal/DeadlineExceeded/Unavailable——WithRetryErrCodes 的 switch
+	// 把这三码视为"已在默认集合"而跳过追加；若默认集合只有 Internal，
+	// 调用方显式传 DeadlineExceeded/Unavailable 将永远不生效（静默丢码）。
+	defaultErrCodes = []codes.Code{codes.Internal, codes.DeadlineExceeded, codes.Unavailable}
 )
 
 // RetryOption set the retry retryOptions.
@@ -62,17 +65,21 @@ func WithRetryInterval(t time.Duration) RetryOption {
 	}
 }
 
-// WithRetryErrCodes set the trigger retry error code
+// WithRetryErrCodes set the trigger retry error code.
+// 注意：必须基于 defaultErrCodes 构造【局部副本】——直接 append 到包级切片
+// 会污染后续所有 retry 实例（且并发创建拦截器时有 data race）。
 func WithRetryErrCodes(errCodes ...codes.Code) RetryOption {
+	retryCodes := append([]codes.Code(nil), defaultErrCodes...) // 局部副本
 	for _, errCode := range errCodes {
 		switch errCode {
 		case codes.Internal, codes.DeadlineExceeded, codes.Unavailable:
+			// 已在默认集合中
 		default:
-			defaultErrCodes = append(defaultErrCodes, errCode)
+			retryCodes = append(retryCodes, errCode)
 		}
 	}
 	return func(o *retryOptions) {
-		o.errCodes = defaultErrCodes
+		o.errCodes = retryCodes
 	}
 }
 

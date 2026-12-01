@@ -54,9 +54,9 @@ var componentSpecs = map[string]componentSpec{
 	// 消息/任务
 	"rabbitmq_publish":         {label: "RabbitMQ发布", group: groupMsgTask, kind: kindDuration},
 	"rabbitmq_consume":         {label: "RabbitMQ消费", group: groupMsgTask, kind: kindDuration},
-	"rabbitmq_connected":       {label: "RabbitMQ连接", group: groupMsgTask, kind: kindGauge, gaugeRule: &gaugeRule{kind: gaugeRuleEqZero, warnLevel: DiagnosisCritical}},
+	"rabbitmq_connected":       {label: "RabbitMQ连接", group: groupMsgTask, kind: kindGauge, unit: "conn", gaugeRule: &gaugeRule{kind: gaugeRuleEqZero, warnLevel: DiagnosisCritical}},
 	"rabbitmq_reconnect_count": {label: "RabbitMQ重连次数", group: groupMsgTask, kind: kindCounter},
-	"rabbitmq_queue_messages":  {label: "RabbitMQ队列积压", group: groupMsgTask, kind: kindGauge},
+	"rabbitmq_queue_messages":  {label: "RabbitMQ队列积压", group: groupMsgTask, kind: kindGauge, unit: "queues"},
 	"cron_task":                {label: "定时任务", group: groupMsgTask, kind: kindDuration},
 	// 基础设施
 	"lock_acquire":          {label: "分布式锁", group: groupInfra, kind: kindDuration},
@@ -81,26 +81,26 @@ var componentSpecs = map[string]componentSpec{
 	"db_pool_open_connections":         {label: "DB连接池总数", group: groupData, kind: kindGauge},
 	"db_pool_in_use_connections":       {label: "DB连接池在用", group: groupData, kind: kindGauge, gaugeRule: &gaugeRule{kind: gaugeRuleAbove, threshold: 100, warnLevel: DiagnosisWarn}},
 	"db_pool_wait_count":               {label: "DB连接等待次数", group: groupData, kind: kindCounter},
-	"db_pool_wait_duration_seconds":    {label: "DB连接等待时长", group: groupData, kind: kindCounter},
+	"db_pool_wait_duration_seconds":    {label: "DB连接等待时长", group: groupData, kind: kindCounter, unit: "s"},
 	"redis_pool_total_conns":           {label: "Redis连接池总数", group: groupData, kind: kindGauge},
 	"redis_pool_idle_conns":            {label: "Redis连接池空闲", group: groupData, kind: kindGauge},
 	"redis_pool_wait_count":            {label: "Redis连接等待次数", group: groupData, kind: kindCounter},
-	"redis_pool_wait_duration_seconds": {label: "Redis连接等待时长", group: groupData, kind: kindCounter},
+	"redis_pool_wait_duration_seconds": {label: "Redis连接等待时长", group: groupData, kind: kindCounter, unit: "s"},
 	"redis_pool_timeouts":              {label: "Redis连接等待超时", group: groupData, kind: kindCounter},
 	"gows_local_connections":           {label: "WebSocket连接", group: groupHTTP, kind: kindGauge},
 	"gows_remote_uids":                 {label: "远端UID", group: groupHTTP, kind: kindGauge},
 	// 运行时（gauge，不差分）
 	"go_goroutines":                        {label: "goroutine", group: groupRuntime, kind: kindGauge},
-	"go_memstats_alloc_bytes":              {label: "内存分配", group: groupRuntime, kind: kindGauge},
+	"go_memstats_alloc_bytes":              {label: "堆内存", group: groupRuntime, kind: kindGauge, unit: "bytes"},
 	"logger_router_active_loggers":         {label: "活跃logger", group: groupRuntime, kind: kindGauge},
 	"uptime":                               {label: "运行时长", group: groupRuntime, kind: kindCounter, unit: "分钟"},
-	"metrics_reporter_last_push_timestamp": {label: "上次推送时间", group: groupRuntime, kind: kindGauge},
+	"metrics_reporter_last_push_timestamp": {label: "上次推送时间", group: groupRuntime, kind: kindGauge, unit: "datetime"},
 	"logger_dropped_entries":               {label: "日志丢弃", group: groupInfra, kind: kindCounter},
 }
 
 // 分组名常量（goconst：避免重复字符串字面量）。
 const (
-	groupHTTP    = "HTTP"
+	groupHTTP    = "HTTP/gRPC"
 	groupData    = "数据层"
 	groupMsgTask = "消息/任务"
 	groupInfra   = "基础设施"
@@ -113,6 +113,48 @@ const (
 
 // groupOrder 报告分组顺序。
 var groupOrder = []string{groupHTTP, groupData, groupMsgTask, groupInfra, groupRuntime}
+
+// componentPrefixes 配置段(yml顶层) → 该组件的指标前缀。
+// 周期报告按当前应用 yml 启用的配置段展示对应指标（即使零值也展示，
+// 让运维看到全貌——零值折叠会把"配置了但当前无流量"的组件藏掉）。
+// 前缀为空串 = 恒展示（运行时/通用指标，任何应用都有）。
+var componentPrefixes = map[string][]string{
+	"http":       {"http_"},
+	"grpc":       {"grpc_"},
+	"redis":      {"redis_"},
+	"database":   {"db_"},
+	"rabbitmq":   {"rabbitmq_"},
+	"kqRabbitmq": {"kafka_"},
+	"etcdInfo":   {"etcd_"},
+	"nacosInfo":  {"nacos_"},
+	"goroutine":  {"gogroutine_"},
+	"cron":       {"cron_"},
+	"sentinel":   {"sentinel_"},
+	"email":      {"email_"},
+	"sms":        {"sms_"},
+	"logger":     {"logger_"},
+	// 恒展示（不依赖配置段）
+	"": {"go_goroutines", "go_memstats_alloc_bytes", "uptime",
+		"metrics_reporter_last_push_timestamp", "panic_recovered",
+		"request_timeout", "request_retry", "lock_acquire",
+		"query_build", "cache_operation", "gows_"},
+}
+
+// lastPushSpecKey 上次推送时间指标（放报告开头展示，分组渲染时排除避免重复）。
+const lastPushSpecKey = "metrics_reporter_last_push_timestamp"
+
+// renderLastPushLine 渲染"上次推送时间"行（报告开头）。
+func renderLastPushLine(s *MetricSnapshot) string {
+	for name, gm := range s.Gauges {
+		if metricBase(name) != lastPushSpecKey {
+			continue
+		}
+		for _, v := range gm {
+			return fmt.Sprintf("上次推送时间: %s", FormatUnixMillis(v))
+		}
+	}
+	return ""
+}
 
 // metricBase 从指标名提取 base（去单位后缀）。
 // 顺序：先裁 _duration_seconds（标准耗时后缀），再裁 _seconds（gRPC 的
@@ -128,7 +170,7 @@ func metricBase(name string) string {
 
 // RenderReport 把窗口增量渲染成企业微信文本。
 // window 为窗口时长（算 QPS）；instance 为实例标识。
-func RenderReport(s *MetricSnapshot, window time.Duration, instance string) string {
+func RenderReport(s *MetricSnapshot, window time.Duration, instance string, th DiagnosisThresholds, enabledComponents ...string) string {
 	if s == nil {
 		return "指标快照为空"
 	}
@@ -141,9 +183,16 @@ func RenderReport(s *MetricSnapshot, window time.Duration, instance string) stri
 	fmt.Fprintf(&b, "📊 sunshine 指标报告 · %s · %s\n", FormatIntervalText(window), instance)
 	b.WriteString(strings.Repeat("─", 28) + "\n")
 
-	// 按分组渲染
+	// 上次推送时间放开头（值班人第一眼看到最近推送，不用翻到运行时分组）
+	if line := renderLastPushLine(s); line != "" {
+		b.WriteString(line + "\n")
+	}
+
+	// 按启用组件展示（周期报告要全貌：配置了的组件指标都打印，含零值）。
+	// enabledComponents 为空 = 展示全部 componentSpecs。
+	allow := buildAllowSet(enabledComponents)
 	for _, group := range groupOrder {
-		lines := renderGroup(s, group, sec)
+		lines := renderGroupAll(s, group, sec, allow, th)
 		if len(lines) == 0 {
 			continue
 		}
@@ -153,21 +202,59 @@ func RenderReport(s *MetricSnapshot, window time.Duration, instance string) stri
 		}
 	}
 
-	// 未识别的指标（新增组件未加 spec）：兜底展示，避免静默丢失
-	if extra := renderUnrecognized(s, sec); len(extra) > 0 {
+	// 未识别指标（新增组件未加 spec）：仍兜底展示，避免静默丢失
+	if extra := renderUnrecognizedAll(s, sec, allow); len(extra) > 0 {
 		b.WriteString("【其他】\n")
 		for _, ln := range extra {
 			b.WriteString(ln + "\n")
 		}
 	}
-
 	return b.String()
 }
 
-// renderGroup 渲染一个分组的所有组件行。
-func renderGroup(s *MetricSnapshot, group string, sec float64) []string {
+// buildAllowSet 根据启用的配置段构建"允许展示的指标 base 集合"。
+// enabledComponents 为空 = 全部 componentSpecs 允许展示。
+// 匹配规则：指标 base 以该组件前缀开头，或属于恒展示清单。
+func buildAllowSet(enabledComponents []string) map[string]bool {
+	allow := map[string]bool{}
+	// 恒展示清单（无条件）
+	for _, p := range componentPrefixes[""] {
+		allow[p] = true
+	}
+	if len(enabledComponents) == 0 {
+		return nil // nil = 不过滤，展示全部
+	}
+	enabled := map[string]bool{}
+	for _, c := range enabledComponents {
+		enabled[c] = true
+	}
+	for comp, prefixes := range componentPrefixes {
+		if comp == "" || !enabled[comp] {
+			continue
+		}
+		for _, p := range prefixes {
+			allow[p] = true
+		}
+	}
+	return allow
+}
+
+// allowed 判断指标 base 是否在允许集合内（nil 集合 = 全部允许）。
+func allowed(allow map[string]bool, base string) bool {
+	if allow == nil {
+		return true
+	}
+	for p := range allow {
+		if strings.HasPrefix(base, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// renderGroupAll 渲染分组内所有匹配允许集合的指标（含零值——周期报告要全貌）。
+func renderGroupAll(s *MetricSnapshot, group string, sec float64, allow map[string]bool, th DiagnosisThresholds) []string {
 	var lines []string
-	// 收集该分组的指标（按 label 排序保证稳定）
 	type item struct {
 		base string
 		spec componentSpec
@@ -176,84 +263,251 @@ func renderGroup(s *MetricSnapshot, group string, sec float64) []string {
 	for name := range s.Durations {
 		base := metricBase(name)
 		spec, ok := componentSpecs[base]
-		if ok && spec.group == group {
+		if ok && spec.group == group && allowed(allow, base) {
 			items = append(items, item{base, spec})
 		}
 	}
-	for name := range s.Counters {
+	seen := map[string]bool{}
+	for _, it := range items {
+		seen[it.base] = true
+	}
+	appendItem := func(name string) {
 		base := metricBase(name)
-		spec, ok := componentSpecs[base]
-		if ok && spec.group == group {
-			// 避免与 durations 重复
-			dup := false
-			for _, it := range items {
-				if it.base == base {
-					dup = true
-					break
-				}
-			}
-			if !dup {
-				items = append(items, item{base, spec})
-			}
+		if base == lastPushSpecKey {
+			return // 上次推送时间已在报告开头展示，分组里跳过
 		}
+		spec, ok := componentSpecs[base]
+		if !ok || spec.group != group || !allowed(allow, base) || seen[base] {
+			return
+		}
+		seen[base] = true
+		items = append(items, item{base, spec})
+	}
+	for name := range s.Counters {
+		appendItem(name)
 	}
 	for name := range s.Gauges {
-		base := metricBase(name)
-		spec, ok := componentSpecs[base]
-		if ok && spec.group == group {
-			dup := false
-			for _, it := range items {
-				if it.base == base {
-					dup = true
-					break
-				}
-			}
-			if !dup {
-				items = append(items, item{base, spec})
-			}
-		}
+		appendItem(name)
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].spec.label < items[j].spec.label })
-
 	for _, it := range items {
-		if ln := renderItem(s, it.base, it.spec, sec); ln != "" {
-			lines = append(lines, ln)
+		ln, isZero := renderItemMeaningful(s, it.base, it.spec, sec, th)
+		if isZero || ln == "" {
+			continue // 无样本/全零：不展示（配置了但无数据时分组仍出现，由 "-" 或跳过体现）
 		}
+		lines = append(lines, ln)
 	}
 	return lines
 }
 
-// renderItem 渲染单个组件行。
-func renderItem(s *MetricSnapshot, base string, spec componentSpec, sec float64) string {
-	// 优先从 Durations 找（duration/cache 类）
-	for name, agg := range s.Durations {
-		if metricBase(name) != base {
-			continue
-		}
-		line := renderDurationLine(spec.label, agg, sec, s.DurationsByLabel[name])
-		// cache 类追加命中率（从 cache_hit_total/cache_miss_total 取）
-		if spec.kind == "cache" {
-			if hitRate, ok := cacheHitRate(s); ok {
-				line += fmt.Sprintf(" · 命中 %.1f%%", hitRate*100)
-			}
-		}
-		return line
+// renderQueuesLine 队列积压渲染：全 0 聚合为"N 个全部为 0"；
+// 有积压只列非 0 的 top3（按积压量降序）+ 总数提示，突出异常队列。
+func renderQueuesLine(label string, gm map[string]float64) string {
+	if gaugeAllZero(gm) {
+		return fmt.Sprintf("  %s: %d 个全部为 0", label, len(gm))
 	}
-	// Counter 类
-	for name, cm := range s.Counters {
-		if metricBase(name) != base {
-			continue
-		}
-		return renderCounterLine(spec.label, cm, sec, spec.unit)
+	type kv struct {
+		k string
+		v float64
 	}
-	// Gauge 类（运行时）
-	for name, gm := range s.Gauges {
-		if metricBase(name) != base {
-			continue
+	var nz []kv
+	for k, v := range gm {
+		if v != 0 {
+			nz = append(nz, kv{k, v})
 		}
-		return renderGaugeLine(spec.label, gm)
+	}
+	sort.Slice(nz, func(i, j int) bool { return nz[i].v > nz[j].v })
+	const maxShow = 3
+	parts := make([]string, 0, maxShow+1)
+	for i, it := range nz {
+		if i >= maxShow {
+			parts = append(parts, fmt.Sprintf("…共%d个有积压", len(nz)))
+			break
+		}
+		parts = append(parts, fmt.Sprintf("%s=%.0f", compactLabelKey(it.k), it.v))
+	}
+	return fmt.Sprintf("  %s: %s", label, strings.Join(parts, ", "))
+}
+
+// gaugeThresholdText Gauge 指标的阈值展示文本：
+// 优先 yml gaugeAbove 配置阈值（如 go_goroutines: 5000），其次 spec 内置 gaugeRule。
+func gaugeThresholdText(base string, spec componentSpec, th DiagnosisThresholds) string {
+	if th.GaugeAbove != nil {
+		if v, ok := th.GaugeAbove[base]; ok && v > 0 {
+			return fmt.Sprintf("阈值 %.0f", v)
+		}
+	}
+	if spec.gaugeRule != nil {
+		return gaugeRuleText(spec.gaugeRule)
 	}
 	return ""
+}
+
+// gaugeRuleText Gauge 阈值规则的中文展示（如"阈值 50"/"掉0告警"）。
+func gaugeRuleText(r *gaugeRule) string {
+	switch r.kind {
+	case gaugeRuleAbove:
+		return fmt.Sprintf("阈值 %.0f", r.threshold)
+	case gaugeRuleEqZero:
+		return "掉0告警"
+	}
+	return ""
+}
+
+// renderItemMeaningful 渲染组件行并标记零值/无样本（周期报告过滤噪声用）：
+//
+//	Duration 无样本 / Counter 全零 / Gauge 无规则全零 → isZero=true（不展示）。
+//	Gauge 有 gaugeRule 的 0 保留（断连等异常信号）。
+func renderItemMeaningful(s *MetricSnapshot, base string, spec componentSpec, sec float64, th DiagnosisThresholds) (string, bool) {
+	// 【必须按 spec.kind 选对应 map】不能无固定顺序遍历——
+	// go_memstats_alloc_bytes(Gauge,当前堆内存) 与 go_memstats_alloc_bytes_total(Counter,累计分配)
+	// 的 metricBase 相同；若先遍历 Counters 会取到累计总量（天文数字）并以 bytes 渲染，
+	// 而非当前堆内存 MB（曾导致报告"堆内存: 64465672 bytes"）。
+	// 按 kind 精确匹配可从根上消除同名跨类型冲突。
+	switch spec.kind {
+	case kindDuration, kindCache:
+		for name, agg := range s.Durations {
+			if metricBase(name) != base {
+				continue
+			}
+			if agg == nil || agg.Count == 0 {
+				return "", true // 无样本
+			}
+			line := renderDurationLine(spec.label, agg, sec, s.DurationsByLabel[name])
+			if spec.kind == kindCache {
+				if hitRate, ok := cacheHitRate(s); ok {
+					line += fmt.Sprintf(" · 命中 %.1f%%", hitRate*100)
+				}
+			}
+			return line, false
+		}
+	case kindCounter:
+		for name, cm := range s.Counters {
+			if metricBase(name) != base {
+				continue
+			}
+			// Counter 零值也展示：连接池"0 次等待/0 超时"是有效信息，不是噪声。
+			return renderCounterLine(spec.label, cm, sec, spec.unit), false
+		}
+	case kindGauge:
+		for name, gm := range s.Gauges {
+			if metricBase(name) != base {
+				continue
+			}
+			// 队列积压（unit="queues"）：全 0 聚合、有积压只列非 0 top3。
+			if spec.unit == "queues" && len(gm) > 1 {
+				return renderQueuesLine(spec.label, gm), false
+			}
+			line := renderGaugeLine(spec.label, gm, spec.unit)
+			// 有阈值的 Gauge 同显阈值：优先 yml gaugeAbove，其次 spec 内置 gaugeRule。
+			if txt := gaugeThresholdText(base, spec, th); txt != "" {
+				line += "（" + txt + "）"
+			}
+			return line, false
+		}
+	}
+	return "", true // spec 登记但快照无数据
+}
+
+// gaugeAllZero 判断 Gauge 所有 label 值是否为 0。
+func gaugeAllZero(gm map[string]float64) bool {
+	if len(gm) == 0 {
+		return true
+	}
+	for _, v := range gm {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// renderUnrecognizedAll 兜底展示未登记但匹配允许集合的指标（含零值）。
+func renderUnrecognizedAll(s *MetricSnapshot, sec float64, allow map[string]bool) []string {
+	var lines []string
+	var names []string
+	seen := map[string]bool{}
+	shouldRender := func(name string) bool {
+		base := metricBase(name)
+		if _, ok := componentSpecs[base]; ok {
+			return false
+		}
+		if !allowed(allow, base) {
+			return false
+		}
+		// go_/process_/reporter 噪声仍过滤（恒展示清单已含 go_goroutines 等关键项）
+		if strings.HasPrefix(base, "go_") || strings.HasPrefix(base, "process_") ||
+			strings.HasPrefix(base, "metrics_reporter_") {
+			return false
+		}
+		if seen[base] {
+			return false
+		}
+		seen[base] = true
+		return true
+	}
+	for name := range s.Durations {
+		if shouldRender(name) {
+			names = append(names, name)
+		}
+	}
+	for name := range s.Counters {
+		if shouldRender(name) {
+			names = append(names, name)
+		}
+	}
+	for name := range s.Gauges {
+		if shouldRender(name) {
+			names = append(names, name)
+		}
+	}
+	for name := range s.Summaries {
+		if shouldRender(name) {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		ln, isZero := renderUnrecognizedMeaningful(s, name, sec)
+		if isZero || ln == "" {
+			continue // 无样本/全零不进"其他"段（如 grpc_*_total 全 0）
+		}
+		lines = append(lines, ln)
+	}
+	return lines
+}
+
+// renderUnrecognizedMeaningful 兜底行 + 零值标记（与主渲染口径一致）。
+func renderUnrecognizedMeaningful(s *MetricSnapshot, name string, sec float64) (string, bool) {
+	if agg, ok := s.Durations[name]; ok {
+		if agg == nil || agg.Count == 0 {
+			return "", true
+		}
+		return renderDurationLine(name, agg, sec, s.DurationsByLabel[name]), false
+	}
+	if agg, ok := s.Summaries[name]; ok {
+		if agg == nil || agg.Count == 0 {
+			return "", true
+		}
+		return renderSummaryLine(name, agg, sec), false
+	}
+	if cm, ok := s.Counters[name]; ok {
+		var total float64
+		for _, v := range cm {
+			total += v
+		}
+		if total == 0 {
+			return "", true
+		}
+		return renderCounterLine(name, cm, sec), false
+	}
+	if gm, ok := s.Gauges[name]; ok {
+		if gaugeAllZero(gm) {
+			return "", true
+		}
+		return renderGaugeLine(name, gm, ""), false
+	}
+	return "", true
 }
 
 // renderDurationLine 渲染耗时组件行：QPS · 错误率 · P99。
@@ -291,7 +545,12 @@ func renderBreakdown(byLabel map[string]*DurationAgg) string {
 		if agg == nil || agg.Count == 0 {
 			continue
 		}
-		k := compactLabelKey(lk)
+		k := breakdownKey(lk)
+		// 过滤连接管理命令：ping/hello/client 是连接保活/握手，不是业务链路，
+		// 混进分链会挤掉真正慢的 GET/SET/EVAL，误导排障。
+		if isInfraCommand(k) {
+			continue
+		}
 		dst := merged[k]
 		if dst == nil {
 			dst = &DurationAgg{Result: make(map[string]uint64)}
@@ -361,6 +620,17 @@ func renderCounterLine(label string, cm map[string]float64, _ float64, unit ...s
 	if total == 0 {
 		return fmt.Sprintf("  %s: 0 %s", label, u)
 	}
+	// 秒单位（累计等待时长）必须保留小数——%.0f 会把 0.5s 显示成 0 或 1。
+	if u == "s" {
+		line := fmt.Sprintf("  %s: %.3f s", label, total)
+		if errs > 0 {
+			line += fmt.Sprintf(" · 错误 %.0f", errs)
+		}
+		if dist := labelDistribution(cm, "result", 3); dist != "" {
+			line += " · " + dist
+		}
+		return line
+	}
 	line := fmt.Sprintf("  %s: %.0f %s", label, total, u)
 	if errs > 0 {
 		line += fmt.Sprintf(" · 错误 %.0f", errs)
@@ -417,21 +687,44 @@ func labelDistribution(cm map[string]float64, skipKey string, limit int) string 
 }
 
 // renderGaugeLine 渲染 gauge 行（运行时当前值）。
-func renderGaugeLine(label string, gm map[string]float64) string {
+func renderGaugeLine(label string, gm map[string]float64, unit string) string {
 	if len(gm) == 0 {
 		return fmt.Sprintf("  %s: -", label)
 	}
-	// 单值（key 为空或唯一）：直接渲染
+	// 连接类 Gauge（rabbitmq_connected 等多实例）：逐个列 URL 会刷屏，
+	// 聚合为"总数/异常数"——运维关心的是"几个连接、断了几个"。
+	if unit == "conn" {
+		abnormal := 0
+		for _, v := range gm {
+			if v <= 0 {
+				abnormal++
+			}
+		}
+		if abnormal > 0 {
+			return fmt.Sprintf("  %s: %d 个 · ⚠️ %d 个断开", label, len(gm), abnormal)
+		}
+		return fmt.Sprintf("  %s: %d 个 · 全部正常", label, len(gm))
+	}
+	// 单值（key 为空或唯一）：按 spec.unit 格式化
 	if len(gm) == 1 {
 		for _, v := range gm {
-			if label == "内存分配" {
+			switch unit {
+			case "bytes":
 				return fmt.Sprintf("  %s: %s", label, FormatBytes(v))
+			case "datetime":
+				// Unix 秒时间戳 → 年月日时分秒毫秒（本地时区）
+				return fmt.Sprintf("  %s: %s", label, FormatUnixMillis(v))
+			default:
+				// 与诊断异常原因口径一致（formatGaugeValue）——
+				// 否则 120.5 在指标行显示120、异常原因显示120.50，同报告数值打架。
+				return fmt.Sprintf("  %s: %s", label, formatGaugeValue(v))
 			}
-			return fmt.Sprintf("  %s: %.0f", label, v)
 		}
 	}
 	// 多 label（如副本健康态 replica=a:1, replica=b:0）：逐 key 渲染，
 	// 绝不能只取第一个（会丢维度——4 副本只显示 1 个是信息丢失）。
+	// 0 值必须显示（副本=0 是掉线信号），与队列积压（0=正常）语义不同，
+	// 队列积压的聚合在 renderItemMeaningful 按 unit="queues" 特判。
 	keys := make([]string, 0, len(gm))
 	for k := range gm {
 		keys = append(keys, k)
@@ -444,9 +737,51 @@ func renderGaugeLine(label string, gm map[string]float64) string {
 			parts = append(parts, fmt.Sprintf("…共%d个", len(keys)))
 			break
 		}
-		parts = append(parts, fmt.Sprintf("%s=%.0f", compactLabelKey(k), gm[k]))
+		parts = append(parts, fmt.Sprintf("%s=%s", compactLabelKey(k), formatGaugeValue(gm[k])))
 	}
 	return fmt.Sprintf("  %s: %s", label, strings.Join(parts, ", "))
+}
+
+// isInfraCommand 判定"基础设施命令"——连接保活/握手/客户端内部操作，
+// 不是业务链路，不应出现在分链下钻里（会挤掉真正慢的业务命令）。
+func isInfraCommand(key string) bool {
+	switch key {
+	case "ping", "hello", "client", "auth", "select", "info", "quit":
+		return true
+	}
+	return false
+}
+
+// breakdownKey 从 labelsKey 提取"业务主键维度"的值，用于分链聚合。
+//
+// 为什么不能用 compactLabelKey（取字母序第一个维度）：labelsKey 按维度名排序，
+// 首维常是结果/协议维度而非业务维度——gRPC 首维是 grpc_code（结果码），
+// HTTP 首维是 method（HTTP 方法）。按它们分桶会把不同 path/service 的样本
+// 混算 P99，慢链被快链稀释，与"看最慢链"的初衷完全相反。
+// 跳过这些次要维度，取第一个非结果维度（path/grpc_method/service/replica 等）。
+func breakdownKey(lk string) string {
+	for _, pair := range strings.Split(lk, ",") {
+		name, value, ok := strings.Cut(pair, "=")
+		if !ok || value == "" {
+			continue
+		}
+		if isResultDimension(name) {
+			continue
+		}
+		return value
+	}
+	// 全是结果维度（如纯 result=ok/error）→ 退回原 key（至少不丢信息）
+	return lk
+}
+
+// isResultDimension 判定"结果/协议类"维度——它们描述调用结果而非业务链路，
+// 不适合作为分链主键（同一条链的 ok/error 应合并）。
+func isResultDimension(name string) bool {
+	switch name {
+	case "result", "status", "grpc_code", "grpc_status", "code", "method", "http_method":
+		return true
+	}
+	return false
 }
 
 // compactLabelKey 压缩 labelKey 为可读短键：取第一个维度的值
@@ -463,51 +798,7 @@ func compactLabelKey(lk string) string {
 	return first
 }
 
-// renderUnrecognized 渲染未在 componentSpecs 中的指标（兜底，防新增组件静默丢失）。
-func renderUnrecognized(s *MetricSnapshot, sec float64) []string {
-	var lines []string
-	var names []string
-	seen := map[string]bool{}
-	// Durations / Counters / Gauges 三个来源都要兜底，
-	// 否则新增的 Counter/Gauge 组件指标会静默丢失。
-	for name := range s.Durations {
-		if _, ok := componentSpecs[metricBase(name)]; !ok && !seen[metricBase(name)] {
-			seen[metricBase(name)] = true
-			names = append(names, name)
-		}
-	}
-	for name := range s.Counters {
-		if _, ok := componentSpecs[metricBase(name)]; !ok && !seen[metricBase(name)] {
-			seen[metricBase(name)] = true
-			names = append(names, name)
-		}
-	}
-	for name := range s.Gauges {
-		if _, ok := componentSpecs[metricBase(name)]; !ok && !seen[metricBase(name)] {
-			seen[metricBase(name)] = true
-			names = append(names, name)
-		}
-	}
-	for name := range s.Summaries {
-		if _, ok := componentSpecs[metricBase(name)]; !ok && !seen[metricBase(name)] {
-			seen[metricBase(name)] = true
-			names = append(names, name)
-		}
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		if agg, ok := s.Durations[name]; ok {
-			lines = append(lines, renderDurationLine(name, agg, sec, s.DurationsByLabel[name]))
-		} else if agg, ok := s.Summaries[name]; ok {
-			lines = append(lines, renderSummaryLine(name, agg, sec))
-		} else if cm, ok := s.Counters[name]; ok {
-			lines = append(lines, renderCounterLine(name, cm, sec))
-		} else if gm, ok := s.Gauges[name]; ok {
-			lines = append(lines, renderGaugeLine(name, gm))
-		}
-	}
-	return lines
-}
+// renderUnrecognizedLine 渲染兜底指标行 + 零值标记。
 
 // renderSummaryLine 渲染 Summary 家族（如 *_size_bytes）：均值按字节/通用值展示，
 // 绝不套用耗时的 ms 或错误率/P99 口径。

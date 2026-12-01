@@ -285,6 +285,19 @@ func (d *DurationAgg) quantile(q float64) (float64, bool) {
 		frac := (rank - prevCum) / bucketCount
 		return lower + frac*(upper-lower), true
 	}
-	// rank 超过所有桶（理论上不该发生，因最后一桶是 +Inf）
-	return d.Bounds[len(d.Bounds)-1], true
+	// rank 超过已遍历桶：Counts 短于 Bounds 时 rank 可能落在未遍历区，
+	// 不能用 len(Bounds)-1——该元素常是 +Inf/1e300，直接返回会渲染出天文数字 P99。
+	// 用已遍历的最后一桶上界 n-1 兜底。
+	if n > 0 {
+		upper := d.Bounds[n-1]
+		if upper >= 1e300 || math.IsInf(upper, 1) || n == 1 {
+			// +Inf 桶或单桶退化：返回该桶下界（有界可用值）
+			if n > 1 {
+				return d.Bounds[n-2], true
+			}
+			return 0, true
+		}
+		return upper, true
+	}
+	return 0, false
 }

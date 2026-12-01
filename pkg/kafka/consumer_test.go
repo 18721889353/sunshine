@@ -9,6 +9,7 @@ import (
 	"github.com/IBM/sarama"
 
 	"github.com/18721889353/sunshine/pkg/grpc/gtls/certfile"
+	"strings"
 )
 
 var (
@@ -321,3 +322,47 @@ func TestConsumerPartition(t *testing.T) {
 
 	cancel()
 }
+
+// TestConsumeClaim_PanicReturnsError panic 后必须返回 error（否则 sarama 视为
+// claim 正常结束、分区静默停止）。曾因两个 defer LIFO 顺序错误导致 err 保持 nil。
+func TestConsumeClaim_PanicReturnsError(t *testing.T) {
+	h := &defaultConsumerHandler{
+		ctx: context.Background(),
+		handleMessageFn: func(*sarama.ConsumerMessage) error {
+			panic("boom")
+		},
+	}
+	// claim.Messages() 返回可关闭的 channel，让循环能取到第一条消息触发 panic
+	ch := make(chan *sarama.ConsumerMessage, 1)
+	ch <- &sarama.ConsumerMessage{}
+	close(ch)
+	err := h.ConsumeClaim(&fakeSession{}, &fakeClaim{ch: ch})
+	if err == nil {
+		t.Fatal("panic 后必须返回 error，否则分区静默停止")
+	}
+	if !strings.Contains(err.Error(), "panic") {
+		t.Errorf("错误应说明 panic, got %v", err)
+	}
+}
+
+type fakeSession struct{ sarama.ConsumerGroupSession }
+
+func (s *fakeSession) Claims() map[string][]int32                  { return nil }
+func (s *fakeSession) MemberID() string                            { return "" }
+func (s *fakeSession) GenerationID() int32                         { return 0 }
+func (s *fakeSession) MarkOffset(string, int32, int64, string)     {}
+func (s *fakeSession) MarkMessage(*sarama.ConsumerMessage, string) {}
+func (s *fakeSession) ResetOffset(string, int32, int64, string)    {}
+func (s *fakeSession) Commit()                                     {}
+func (s *fakeSession) Context() context.Context                    { return context.Background() }
+
+type fakeClaim struct {
+	ch chan *sarama.ConsumerMessage
+	sarama.ConsumerGroupClaim
+}
+
+func (c *fakeClaim) Topic() string                            { return "t" }
+func (c *fakeClaim) Partition() int32                         { return 0 }
+func (c *fakeClaim) InitialOffset() int64                     { return 0 }
+func (c *fakeClaim) HighWaterMarkOffset() int64               { return 0 }
+func (c *fakeClaim) Messages() <-chan *sarama.ConsumerMessage { return c.ch }

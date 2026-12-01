@@ -2,7 +2,10 @@ package es
 
 import (
 	"context"
+	"sync"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 
 	pkgmetrics "github.com/18721889353/sunshine/pkg/metrics"
 )
@@ -24,7 +27,24 @@ func observeES(op string, err error, cost time.Duration) {
 //
 // 为什么必须有：连接断开时只有操作失败（es_operation_duration error）能间接反映，
 // 且错误率可能被正常流量稀释。独立的健康探针给出明确的"连通/不连通"信号。
-var esConnected = pkgmetrics.Gauge("es_connected", "Elasticsearch connectivity (1=reachable, 0=unreachable).", "cluster")
+var (
+	esConnectedOnce sync.Once
+	esConnected     *prometheus.GaugeVec
+)
+
+// getESConnected 惰性创建并注册 es_connected——
+// 未配置 ES 时不产生任何样本（零值 Gauge 会被诊断 eqZero 误报"ES掉0"）。
+// 只有首次 ObserveESConnected（真实配置 ES 后）才注册。
+func getESConnected() *prometheus.GaugeVec {
+	esConnectedOnce.Do(func() {
+		esConnected = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "es_connected",
+			Help: "Elasticsearch connectivity (1=reachable, 0=unreachable).",
+		}, []string{"cluster"})
+		pkgmetrics.MustRegister(esConnected)
+	})
+	return esConnected
+}
 
 // ObserveESConnected 记录 ES 连通性。
 func ObserveESConnected(reachable bool) {
@@ -32,7 +52,7 @@ func ObserveESConnected(reachable bool) {
 	if reachable {
 		v = 1.0
 	}
-	esConnected.WithLabelValues("default").Set(v)
+	getESConnected().WithLabelValues("default").Set(v)
 }
 
 // StartHealthMonitor 定期 Ping ES 并记录连通性（30s 一次）。

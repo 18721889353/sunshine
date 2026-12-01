@@ -108,6 +108,9 @@ type verifyOptions struct {
 	verifyType       int // 1: StandardVerifyFn, 2: CustomVerifyFn
 	standardVerifyFn StandardVerifyFn
 	customVerifyFn   CustomVerifyFn
+	// authScheme 实例级认证方案（apply 时从 authOptions 同步）。
+	// jwtVerify 只接收本结构，若读包级 authScheme 会 data race 且多实例互相覆盖。
+	authScheme string
 }
 
 // defaultVerifyOptions 返回默认验证配置（使用标准 Claims）
@@ -144,6 +147,14 @@ func defaultAuthOptions() *authOptions {
 func (o *authOptions) apply(opts ...AuthOption) {
 	for _, opt := range opts {
 		opt(o)
+	}
+	// 同步实例级认证方案到验证配置：jwtVerify 只接收 verifyOptions，
+	// 需在此拿到 authScheme，避免读包级变量（并发写 data race + 多实例覆盖）。
+	if o.verifyOpts == nil {
+		o.verifyOpts = defaultVerifyOptions()
+	}
+	if o.verifyOpts.authScheme == "" {
+		o.verifyOpts.authScheme = o.authScheme
 	}
 }
 
@@ -227,11 +238,18 @@ func jwtVerify(ctx context.Context, opt *verifyOptions, mgr *jwt.Manager) (conte
 	if opt == nil {
 		opt = &verifyOptions{
 			verifyType: 1,
+			authScheme: authScheme, // 默认 "Bearer"
 		}
 	}
+	scheme := opt.authScheme
+	if scheme == "" {
+		scheme = authScheme // 兜底包级默认
+	}
 
-	// 从 metadata 中提取 Token（自动去除 Scheme 前缀）
-	token, err := grpc_auth.AuthFromMD(ctx, authScheme)
+	// 从 metadata 中提取 Token（自动去除 Scheme 前缀）。
+	// 必须用 opt.authScheme（实例配置）而非包级 authScheme——
+	// 包级变量是并发写的（构造时赋值），多实例/热更新会 data race 且互相覆盖。
+	token, err := grpc_auth.AuthFromMD(ctx, scheme)
 	if err != nil {
 		return ctx, status.Errorf(codes.Unauthenticated, "%v", err)
 	}

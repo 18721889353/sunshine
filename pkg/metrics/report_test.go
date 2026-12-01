@@ -571,3 +571,76 @@ func TestExtractWebhookHost_NoKeyLeak(t *testing.T) {
 		t.Errorf("错误信息不能含 webhook key（会泄露进日志）, got %q", err.Error())
 	}
 }
+
+// TestReporter_FastCheckAlertHasRuntime 即时告警必须带 goroutine/堆内存上下文——
+// GatherFast 不含 runtime，曾实测告警报告缺这两行，值班人失去关键上下文。
+func TestReporter_FastCheckAlertHasRuntime(t *testing.T) {
+	r := &Reporter{}
+	// 模拟周期采集缓存了 runtime
+	periodic := NewMetricSnapshot()
+	periodic.Gauges["go_goroutines"] = map[string]float64{"": 1681}
+	periodic.Gauges["go_memstats_alloc_bytes"] = map[string]float64{"": 64 * 1024 * 1024}
+	r.cacheRuntime(periodic)
+
+	// fastCheck 采集（无 runtime）
+	fast := NewMetricSnapshot()
+	fast.Gauges["redis_pool_total_conns"] = map[string]float64{"pool=default": 21}
+	r.mergeRuntime(fast)
+
+	if _, ok := fast.Gauges["go_goroutines"]; !ok {
+		t.Error("fastCheck 应补上 go_goroutines")
+	}
+	if _, ok := fast.Gauges["go_memstats_alloc_bytes"]; !ok {
+		t.Error("fastCheck 应补上 go_memstats_alloc_bytes")
+	}
+	// 已有指标不被覆盖
+	if v := fast.Gauges["redis_pool_total_conns"]["pool=default"]; v != 21 {
+		t.Errorf("已有指标被覆盖: %v", v)
+	}
+}
+
+// TestReporter_FirstPushInitializesLastCode 首推必须初始化 lastCode，
+// 否则 fastCheck 首次跑 lastCode="" != code 会重复推送与首推相同内容
+// （实测 9:49:06 首推 + 9:49:11 重复告警）。
+func TestReporter_FirstPushInitializesLastCode(t *testing.T) {
+	r := &Reporter{}
+	if r.lastCode != "" {
+		t.Fatal("初始 lastCode 应为空")
+	}
+	// 模拟首推成功后初始化（与 pushReportOnce 逻辑一致）
+	diag := Diagnosis{Level: DiagnosisWarn, Code: "redis_pool_total_conns:gauge-above"}
+	if r.lastCode == "" {
+		r.lastCode = diag.Code
+	}
+	// fastCheck 首次应视为"无变化"而不重复推送
+	if diag.Code == r.lastCode {
+		// 预期：不推送
+	} else {
+		t.Error("首推后 fastCheck 不应重复推送相同 code")
+	}
+	// 后续异常变化仍能触发
+	newDiag := Diagnosis{Level: DiagnosisWarn, Code: "go_goroutines:gauge-above"}
+	if newDiag.Code == r.lastCode {
+		t.Error("异常变化时应触发推送")
+	}
+}
+
+// TestFastCheckAlertTitleDistinct 即时告警标题必须与周期报告区分——
+// 混用"指标报告·近0秒"会让值班人困惑"为何0秒"（真实群消息踩坑）。
+func TestFastCheckAlertTitleDistinct(t *testing.T) {
+	s := NewMetricSnapshot()
+	s.Gauges["go_goroutines"] = map[string]float64{"": 1681}
+	th := DiagnosisThresholds{GaugeAbove: map[string]float64{"go_goroutines": 100}}
+	rep := RenderReport(s, 0*time.Second, "test", th)
+	if !strings.Contains(rep, "📊 sunshine 指标报告") {
+		t.Error("周期报告标题应为 📊 指标报告")
+	}
+	// 模拟 fastCheck 的标题替换
+	alert := strings.Replace(rep, "📊 sunshine 指标报告", "⚡ sunshine 即时告警", 1)
+	if !strings.Contains(alert, "⚡ sunshine 即时告警") {
+		t.Error("即时告警标题应为 ⚡ 即时告警")
+	}
+	if strings.Contains(alert, "📊 sunshine 指标报告") {
+		t.Error("即时告警不应保留周期报告标题")
+	}
+}

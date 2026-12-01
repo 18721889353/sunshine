@@ -30,7 +30,7 @@ const (
 //
 // 核心机制：
 //   - 设置 SetPongHandler，每次收到 Pong 响应帧时刷新 ReadDeadline
-//   - ReadDeadline = interval + 3 × pongTimeout（保证大于心跳间隔，避免竞态）
+//   - ReadDeadline = interval + 2 × pongTimeout（保证大于心跳间隔，避免竞态）
 //   - 配合 StartHeartbeat 发送的 Ping 控制帧，构成协议级连接活性检测
 //   - 当网络断开时，ReadMessage 会在 ReadDeadline 过后返回 timeout 错误
 //

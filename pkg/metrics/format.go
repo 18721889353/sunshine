@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -41,10 +42,34 @@ func FormatIntervalText(interval time.Duration) string {
 	return fmt.Sprintf("近%d秒", int(interval/time.Second))
 }
 
+// FormatUnixMillis 把 Unix 秒时间戳（浮点，可含毫秒）渲染成中文完整格式：
+// "2026年11月30日 11时29分10秒123毫秒"（本地时区）。
+// 报告里的"上次推送时间"是 Unix 秒 Gauge，直接显示数字不可读。
+func FormatUnixMillis(sec float64) string {
+	if sec <= 0 {
+		return "-" // 0 = 从未推送
+	}
+	// 先 Round 到毫秒再拆分：float64 存 1796009350.123 实际是 ...1229999，
+	// 直接取小数部分会得到 .122（差 1ms）——整数毫秒运算避免此误差。
+	totalMillis := int64(math.Round(sec * 1000))
+	t := time.UnixMilli(totalMillis)
+	millis := t.Nanosecond() / int(time.Millisecond)
+	return fmt.Sprintf("%s%03d毫秒", t.Format("2006年01月02日 15时04分05秒"), millis)
+}
+
 // FormatBytes 把字节数渲染成人类可读（KB/MB/GB）。
 func FormatBytes(b float64) string {
 	const unit = 1024
 	const suffixes = "KMGTPE" // 索引 0..5
+	if math.IsNaN(b) {
+		return "-B" // NaN 无意义，避免 "NaNB" 出现在报告
+	}
+	if math.IsInf(b, 1) {
+		return "+InfB"
+	}
+	if math.IsInf(b, -1) {
+		return "-InfB"
+	}
 	if b < unit {
 		if b < 0 {
 			b = 0 // 字节数不应为负；防御外部异常值，避免 "-5B" 误导
@@ -56,6 +81,11 @@ func FormatBytes(b float64) string {
 	for n := b / unit; n >= unit && exp < len(suffixes)-1; n /= unit {
 		div *= unit
 		exp++
+	}
+	// 超出 EB 后 b/div 仍是天文数字（1e300/1024^5），会撑爆报告；
+	// 用科学计数法压缩到固定宽度。
+	if b/div >= 1e6 {
+		return fmt.Sprintf("%.1e%cB", b/div, suffixes[exp])
 	}
 	return fmt.Sprintf("%.1f%cB", b/div, suffixes[exp])
 }

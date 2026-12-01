@@ -122,3 +122,72 @@ func TestShow_WebhookURLRedacted(t *testing.T) {
 		t.Errorf("非敏感字段应保留, got %q", out)
 	}
 }
+
+// TestShow_WebhookRoutesURLsRedacted 真实配置守护：webhook key 在
+// webhookRoutes[].urls（JSON key "urls"）而非 "webhookURL"。
+// 旧实现按字段名脱敏，真实配置 key 明文泄露——本用例必须用真实字段名。
+func TestShow_WebhookRoutesURLsRedacted(t *testing.T) {
+	cfg := struct {
+		WebhookRoutes []struct {
+			Types []string `json:"types"`
+			Urls  []string `json:"urls"`
+		} `json:"webhookRoutes"`
+	}{
+		WebhookRoutes: []struct {
+			Types []string `json:"types"`
+			Urls  []string `json:"urls"`
+		}{
+			{
+				Types: []string{"alert"},
+				Urls: []string{
+					"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=SECRET_ROUTE_KEY_123",
+				},
+			},
+		},
+	}
+	out := Show(cfg)
+	if strings.Contains(out, "SECRET_ROUTE_KEY_123") {
+		t.Errorf("webhookRoutes.urls 的 key 必须脱敏（真实配置字段名）, got %q", out)
+	}
+	if !strings.Contains(out, "******") {
+		t.Errorf("脱敏后应有 ****** 标记, got %q", out)
+	}
+}
+
+// TestShow_AccessKeysRedacted 其他凭据字段也必须脱敏。
+func TestShow_AccessKeysRedacted(t *testing.T) {
+	cfg := struct {
+		AccessKeyID     string `json:"accessKeyId"`
+		AccessKeySecret string `json:"accessKeySecret"`
+		Password        string `json:"password"`
+	}{
+		AccessKeyID:     "SECRET_AK_ID",
+		AccessKeySecret: "SECRET_AK_KEY",
+		Password:        "SECRET_PWD",
+	}
+	out := Show(cfg)
+	for _, secret := range []string{"SECRET_AK_ID", "SECRET_AK_KEY", "SECRET_PWD"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("凭据 %s 必须脱敏, got %q", secret, out)
+		}
+	}
+}
+
+// TestParse_YamlTagWithUnderscore 带下划线的 yaml key 必须能解析到生成的结构体字段。
+// viper 默认用 mapstructure tag/字段名，生成器只有 yaml tag——
+// go_goroutines → GoGoroutines 字段名匹配不上，静默解析为 0（阈值失效无感知）。
+func TestParse_YamlTagWithUnderscore(t *testing.T) {
+	data := []byte("go_goroutines: 123\ndb_pool_in_use_connections: 45\nmaxIdleConns: 6\n")
+	type cfg struct {
+		GoGoroutines           int `yaml:"go_goroutines"`
+		DBPoolInUseConnections int `yaml:"db_pool_in_use_connections"`
+		MaxIdleConns           int `yaml:"maxIdleConns"`
+	}
+	var c cfg
+	if err := ParseConfigData(data, "yaml", &c); err != nil {
+		t.Fatal(err)
+	}
+	if c.GoGoroutines != 123 || c.DBPoolInUseConnections != 45 || c.MaxIdleConns != 6 {
+		t.Errorf("下划线 key 解析失败: %+v", c)
+	}
+}

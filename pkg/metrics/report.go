@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/url"
 	"os"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -148,11 +149,13 @@ type Reporter struct {
 	routes              []WebhookRoute // 推送路由规则（按顺序先命中先生效）
 	interval            time.Duration
 	prev                *MetricSnapshot                 // 上一窗口累计快照，仅 run goroutine 访问
+	lastRuntime         map[string]map[string]float64   // 最近一次周期采集的 runtime gauges（fastCheck 告警补上下文用）
 	lastCode            string                          // 上次诊断 code，仅 run goroutine 访问
 	lastPushAt          time.Time                       // 上次推送时间（算窗口标签）
 	lastImmediatePushAt time.Time                       // 上次即时推送时间（防抖）
 	lastFailAt          time.Time                       // 上次推送失败时间（失败退避）
 	instance            string                          // 实例标识
+	enabledComponents   []string                        // 启用的配置段（周期报告按此展示指标；空=全部）
 	thresholds          DiagnosisThresholds             // 诊断阈值（零值 → 用默认）
 	hook                DiagnosisHook                   // 业务定制诊断钩子（nil → 走框架通用诊断）
 	gatherFn            func() (*MetricSnapshot, error) // 测试注入；nil 走 GatherFast
@@ -244,7 +247,16 @@ func validateThresholds(th DiagnosisThresholds) {
 	}
 }
 
-// ReporterOption 报告器可选项（大厂标准：默认 + 可覆盖）。
+// WithEnabledComponents 按应用 yml 启用的配置段过滤周期报告指标
+// （如 ["redis","database","rabbitmq"] 只展示这些组件的指标，含零值）。
+// 不设置 = 展示全部 componentSpecs。
+func WithEnabledComponents(comps ...string) ReporterOption {
+	return func(r *Reporter) {
+		r.enabledComponents = comps
+	}
+}
+
+// ReporterOption Reporter 配置选项。
 type ReporterOption func(*Reporter)
 
 // WithDiagnosisThresholds 覆盖诊断阈值（不同业务容忍度不同：
@@ -457,11 +469,23 @@ func (r *Reporter) run() {
 		case <-r.done:
 			return
 		case <-periodic.C:
-			r.pushReportOnce()
+			r.safeRun(r.pushReportOnce)
 		case <-fast.C:
-			r.fastCheck()
+			r.safeRun(r.fastCheck)
 		}
 	}
+}
+
+// safeRun 包裹单次报告任务：panic 只终止本次，不杀整个推送循环。
+// 【必须有】run goroutine 若无 recover，pushReportOnce/fastCheck 任一 panic
+// 会让推送循环静默死亡——服务健康但指标报告永久停发（曾实测 push_total 卡住）。
+func (r *Reporter) safeRun(fn func()) {
+	defer func() {
+		if e := recover(); e != nil {
+			logWarnf("reporter task panic (recovered, next tick retries): %v\n%s", e, debug.Stack())
+		}
+	}()
+	fn()
 }
 
 // pushReportOnce 周期报告：采集 → 差分 → 诊断 → 渲染 → 推送。
@@ -472,10 +496,13 @@ func (r *Reporter) pushReportOnce() {
 		logGatherError("gather", err)
 		return
 	}
+	// 缓存 runtime gauges：fastCheck 用 GatherFast 不含 go_goroutines/go_memstats，
+	// 告警报告会缺运行时上下文（曾实测告警时 goroutine/堆内存行消失）。
+	r.cacheRuntime(cur)
 	delta := WindowDeltaMetric(r.prev, cur)
 	window := r.windowSinceLastPush()
 	diag := r.diagnose(delta)
-	text := mergeDiagnosisIntoReport(RenderReport(delta, window, r.instance), diag)
+	text := mergeDiagnosisIntoReport(RenderReport(delta, window, r.instance, r.thresholds, r.enabledComponents...), diag, delta, window.Seconds())
 
 	if err := r.push(text, ReportTypePeriodic, diag.Level); err != nil {
 		logWarnf("push failed, window kept for retry: %s", err)
@@ -484,10 +511,50 @@ func (r *Reporter) pushReportOnce() {
 	}
 	// 推送成功才提交状态
 	r.prev = cur
-	r.lastCode = diag.Code
+	// 【lastCode 只由 fastCheck 管理，但首推需初始化】——
+	// 若首推不设 lastCode，fastCheck 首次跑时 lastCode="" != code 会
+	// 重复推送与首推相同的内容（实测 9:49:06 首推 + 9:49:11 重复告警）。
+	// 后续周期仍不更新：否则周期先吃掉异常 code，fastCheck 看到相同 code
+	// 会 return，即时告警(alert)永不触发（曾实测：告警时 alert 路由零推送）。
+	if r.lastCode == "" {
+		r.lastCode = diag.Code
+	}
 	r.lastPushAt = time.Now()
 	// 周期推送成功说明 webhook 已恢复，清掉失败退避
 	r.lastFailAt = time.Time{}
+}
+
+// cacheRuntime 缓存周期采集的运行时 Gauge（goroutine/堆内存等）。
+// 仅 run goroutine 访问，无锁。
+func (r *Reporter) cacheRuntime(s *MetricSnapshot) {
+	if s == nil {
+		return
+	}
+	r.lastRuntime = make(map[string]map[string]float64, 2)
+	for name, gm := range s.Gauges {
+		base := metricBase(name)
+		if base == "go_goroutines" || base == "go_memstats_alloc_bytes" {
+			cp := make(map[string]float64, len(gm))
+			for k, v := range gm {
+				cp[k] = v
+			}
+			r.lastRuntime[name] = cp
+		}
+	}
+}
+
+// mergeRuntime 把缓存的运行时 Gauge 补进 fastCheck 快照——
+// GatherFast 刻意不含 runtime（避免 ReadMemStats STW），但告警报告
+// 缺 goroutine/堆内存会让值班人失去关键上下文，故用最近一次周期值填充。
+func (r *Reporter) mergeRuntime(s *MetricSnapshot) {
+	if s == nil || len(r.lastRuntime) == 0 {
+		return
+	}
+	for name, gm := range r.lastRuntime {
+		if _, exists := s.Gauges[name]; !exists {
+			s.Gauges[name] = gm
+		}
+	}
 }
 
 // fastCheck 快速巡检：诊断结论一变化就立刻补推，不等下个报告周期。
@@ -504,6 +571,8 @@ func (r *Reporter) fastCheck() {
 		logGatherError("fast check gather", err)
 		return
 	}
+	// 补 runtime 上下文：GatherFast 不含运行时指标，告警报告必须能看 goroutine/内存。
+	r.mergeRuntime(cur)
 	delta := WindowDeltaMetric(r.prev, cur)
 	diag := r.diagnose(delta)
 	if diag.Code == r.lastCode {
@@ -522,7 +591,10 @@ func (r *Reporter) fastCheck() {
 	}
 
 	window := r.windowSinceLastPush()
-	text := mergeDiagnosisIntoReport(RenderReport(delta, window, r.instance), diag)
+	text := mergeDiagnosisIntoReport(RenderReport(delta, window, r.instance, r.thresholds, r.enabledComponents...), diag, delta, window.Seconds())
+	// 即时告警标题与周期报告区分——两者窗口语义不同（本条=距上次推送，
+	// 周期=固定间隔），混用"指标报告·近0秒"会让值班人困惑"为何0秒"。
+	text = strings.Replace(text, "📊 sunshine 指标报告", "⚡ sunshine 即时告警", 1)
 	if err := r.push(text, ReportTypeAlert, diag.Level); err != nil {
 		logWarnf("immediate push failed, will retry: %s", err)
 		r.lastFailAt = time.Now()

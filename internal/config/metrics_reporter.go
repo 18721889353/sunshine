@@ -41,8 +41,40 @@ func StartMetricsReporter(opts ...pkgmetrics.ReporterOption) {
 	}
 
 	all := buildReporterOptions(cfg.Metrics)
+	// 按 yml 启用的配置段过滤报告指标（配置了的组件都展示，含零值）
+	if comps := detectEnabledComponents(cfg); len(comps) > 0 {
+		all = append(all, pkgmetrics.WithEnabledComponents(comps...))
+	}
 	all = append(all, opts...)
 	pkgmetrics.StartReporter(cfg.Metrics.IntervalSec, all...)
+}
+
+// detectEnabledComponents 反射扫描 Config，返回"已配置(非零值)"的配置段名（yaml tag）。
+// 周期报告按这些段展示对应组件指标——配置了的组件都打印（含零值），
+// 让运维看到全貌（零值折叠会把"配置了但当前无流量"的组件藏掉）。
+func detectEnabledComponents(cfg any) []string {
+	v := reflect.ValueOf(cfg)
+	if v.Kind() == reflect.Ptr {
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return nil
+	}
+	var enabled []string
+	for i := 0; i < v.NumField(); i++ {
+		tag := v.Type().Field(i).Tag.Get("yaml")
+		if tag == "" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "" || name == "-" {
+			continue
+		}
+		if !v.Field(i).IsZero() {
+			enabled = append(enabled, name)
+		}
+	}
+	return enabled
 }
 
 // logReportDisabled 记录报告器未启动原因（logger 可能未就绪，直接用标准 log 留痕）。

@@ -110,7 +110,7 @@ func TestCollectFromFamilies_EndToEnd(t *testing.T) {
 		t.Errorf("应取先出现的 duration warn, got %q", diag.Code)
 	}
 
-	text := RenderReport(d, 600000000000, "host")
+	text := RenderReport(d, 600000000000, "host", DiagnosisThresholds{})
 	if text == "" {
 		t.Error("渲染不应为空")
 	}
@@ -153,7 +153,7 @@ func TestCollectSummary_IsolatedFromDurations(t *testing.T) {
 		t.Errorf("字节 Summary 不应触发耗时/错误率诊断, got %+v", diag)
 	}
 	// 兜底渲染走字节单位，不出现 ms
-	text := RenderReport(s, 60*time.Second, "test")
+	text := RenderReport(s, 60*time.Second, "test", DiagnosisThresholds{})
 	if !strings.Contains(text, "512B") {
 		t.Errorf("字节 Summary 应按字节渲染, got:/n%s", text)
 	}

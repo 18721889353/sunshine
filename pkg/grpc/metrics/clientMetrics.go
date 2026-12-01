@@ -1,12 +1,14 @@
 package metrics
 
 import (
+	"context"
 	"net/http"
 	"sync"
 
 	grpc_prometheus "github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus"
 	"google.golang.org/grpc"
 
+	pkglogger "github.com/18721889353/sunshine/pkg/logger"
 	pkgmetrics "github.com/18721889353/sunshine/pkg/metrics"
 )
 
@@ -54,7 +56,10 @@ func ClientHTTPService(addr string) *http.Server {
 	// run http server
 	go func() {
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			panic("listen and serve error: " + err.Error())
+			// 不能 panic：本 goroutine 无 recover，端口被占用会崩整个进程；
+			// 监控是旁路，失败降级而非拖垮主服务。
+			pkglogger.ErrorWithCtx(context.Background(), "grpc client metrics http server failed (degraded)",
+				pkglogger.Err(err))
 		}
 	}()
 

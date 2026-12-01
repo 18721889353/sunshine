@@ -104,8 +104,10 @@ var (
 func NewRouter() *gin.Engine {
 	r := gin.New()
 
-	r.Use(middleware.PanicRecoveryMetrics()) // panic 埋点：必须在 gin.Recovery() 之前
 	r.Use(gin.Recovery())
+	// panic 埋点必须在 gin.Recovery() 之后（内层）：自身 recover 并 Abort 500，
+	// 否则外层 Recovery 先吞掉 panic，本中间件观察不到（指标恒 0）
+	r.Use(middleware.PanicRecoveryMetrics())
 	r.Use(middleware.Cors())
 	cfg := config.Get()
 
@@ -160,11 +162,11 @@ func NewRouter() *gin.Engine {
 	// 必须免检，否则指标抓取被签名中间件拦截（GET 请求无 body 直接 400）。
 	// /health 在下方 Use 之前注册天然免检，/metrics 由 metrics.Metrics() 在 Use 之后
 	// 注册，故需显式加入白名单。
+	// /metrics 无条件免检：enabled=false 时 /metrics 路由不存在（metrics.Metrics 未注册），
+	// 无条件免检让请求返回 404（资源不存在），而非被签名中间件误拦成 400（签名错误）。
 	ignoreURLs := make([]string, 0, len(cfg.Sign.IgnoreUrls.HTTP)+1)
 	ignoreURLs = append(ignoreURLs, cfg.Sign.IgnoreUrls.HTTP...)
-	if cfg.Metrics.Enabled {
-		ignoreURLs = append(ignoreURLs, "/metrics")
-	}
+	ignoreURLs = append(ignoreURLs, "/metrics")
 	r.Use(
 		middleware.VerifySignatureMiddleware(
 			middleware.WithSignKey(cfg.Sign.SignKey),

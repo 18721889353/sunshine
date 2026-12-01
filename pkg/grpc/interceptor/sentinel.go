@@ -323,6 +323,9 @@ func UnaryServerCircuitBreaker(opts ...SentinelOption) grpc.UnaryServerIntercept
 			pkgmetrics.ObserveSentinelBlock("circuit_breaking")
 			return nil, errcode.StatusServiceUnavailable.ToRPCErr("circuit breaker triggered")
 		}
+		// defer：handler panic（Recovery 在内层）时也能释放 entry，
+		// 否则非 defer 的 entry.Exit 会被跳过 → entry 泄漏、断路器统计失真。
+		defer entry.Exit()
 
 		reply, err := handler(ctx, req)
 		if err != nil {
@@ -333,7 +336,6 @@ func UnaryServerCircuitBreaker(opts ...SentinelOption) grpc.UnaryServerIntercept
 				}
 			}
 		}
-		entry.Exit()
 		return reply, err
 	}
 }
@@ -396,6 +398,8 @@ func UnaryClientCircuitBreaker(opts ...SentinelOption) grpc.UnaryClientIntercept
 			pkgmetrics.ObserveSentinelBlock("circuit_breaking")
 			return errcode.StatusServiceUnavailable.ToRPCErr("circuit breaker triggered")
 		}
+		// defer：invoker panic 时也能释放 entry（避免 entry 泄漏）。
+		defer entry.Exit()
 
 		callErr := invoker(ctx, method, req, reply, cc, opts...)
 		if callErr != nil {
@@ -406,7 +410,6 @@ func UnaryClientCircuitBreaker(opts ...SentinelOption) grpc.UnaryClientIntercept
 				}
 			}
 		}
-		entry.Exit()
 		return callErr
 	}
 }

@@ -70,8 +70,10 @@ var (
 func NewRouter_pbExample() *gin.Engine { //nolint
 	r := gin.New()
 
-	r.Use(middleware.PanicRecoveryMetrics()) // panic 埋点：必须在 gin.Recovery() 之前
 	r.Use(gin.Recovery())
+	// panic 埋点必须在 gin.Recovery() 之后（内层）：自身 recover 并 Abort 500，
+	// 否则外层 Recovery 先吞掉 panic，本中间件观察不到（指标恒 0）
+	r.Use(middleware.PanicRecoveryMetrics())
 	r.Use(middleware.Cors())
 	cfg := config.Get()
 
@@ -116,11 +118,11 @@ func NewRouter_pbExample() *gin.Engine { //nolint
 	if cfg.App.OpenSign {
 		// /metrics 监控端点免检（Prometheus 抓取不带业务签名），
 		// 否则 GET /metrics 被签名中间件 400 拦截，指标抓不到。
+		// 无条件免检：enabled=false 时路由不存在返回 404（而非 400 误导），
+		// 与 routers.go 保持一致。
 		ignoreURLs := make([]string, 0, len(cfg.Sign.IgnoreUrls.HTTP)+1)
 		ignoreURLs = append(ignoreURLs, cfg.Sign.IgnoreUrls.HTTP...)
-		if cfg.Metrics.Enabled {
-			ignoreURLs = append(ignoreURLs, "/metrics")
-		}
+		ignoreURLs = append(ignoreURLs, "/metrics")
 		r.Use(
 			middleware.VerifySignatureMiddleware(
 				middleware.WithSignKey(cfg.Sign.SignKey),

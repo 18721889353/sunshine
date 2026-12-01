@@ -1,6 +1,7 @@
 package gorabbitmq
 
 import (
+	"strings"
 	"testing"
 
 	pkgmetrics "github.com/18721889353/sunshine/pkg/metrics"
@@ -77,5 +78,18 @@ func TestObserveQueueDepth(t *testing.T) {
 	}
 	if !found {
 		t.Error("rabbitmq_queue_messages{queue=test-queue} 未找到")
+	}
+}
+
+// TestMaskURL_NoCredentialInMetricLabel 指标 label 绝不能含密码——
+// /metrics 端点与企微报告都会暴露 label，泄露等于数据库/RabbitMQ 被攻破。
+func TestMaskURL_NoCredentialInMetricLabel(t *testing.T) {
+	raw := "amqp://user:pass@mq.example.invalid:5672/"
+	masked := maskURL(raw)
+	if strings.Contains(masked, "pass") || strings.Contains(masked, "user") {
+		t.Errorf("maskURL 必须移除用户名密码, got %q", masked)
+	}
+	if !strings.Contains(masked, "mq.example.invalid") {
+		t.Errorf("maskURL 应保留 host 供辨识, got %q", masked)
 	}
 }

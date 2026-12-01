@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
-
-	"github.com/gogf/gf/v2/text/gstr"
 )
 
 // GetOs 获取OS名称
@@ -48,7 +46,9 @@ func GetOs(userAgent string) string {
 			name = strings.TrimSpace(s)
 		} else if !strings.Contains(s, name) {
 			if strings.Contains(name, "iPhone") || strings.Contains(name, "iPad") {
-				s = gstr.Trim(s, "Mac OS X")
+				// 等价于原 gstr.Trim(s, "Mac OS X")：gf 默认空白集（\t\v\n\r\f 空格 NUL 0x85 0xA0）+ "Mac OS X"。
+				// 用 []byte 构造以保留 0x85/0xA0 裸字节语义，避免源码出现非法 UTF-8 字面量（staticcheck SA1011）。
+				s = strings.Trim(s, string([]byte{'\t', '\v', '\n', '\r', '\f', ' ', 0x00, 0x85, 0xA0})+"Mac OS X")
 			}
 
 			if s != "" {
