@@ -858,3 +858,12 @@ func cacheHitRate(s *MetricSnapshot) (float64, bool) {
 	}
 	return hit / (hit + miss), true
 }
+
+// IsKnownGaugeKey 校验 gaugeAbove 配置 key 是否匹配已知指标 base。
+// 【配置防御】yml 里 gaugeAbove 的 key 必须与实际指标名一致，否则阈值静默失效
+// （曾实测 yml 配 go_memstats_heap_alloc_bytes 而实际指标是 go_memstats_alloc_bytes，
+// 1GB 堆内存阈值完全不生效）。供启动时校验配置用。
+func IsKnownGaugeKey(key string) bool {
+	_, ok := componentSpecs[key]
+	return ok
+}
