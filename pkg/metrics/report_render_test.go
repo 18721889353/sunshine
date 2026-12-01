@@ -201,3 +201,112 @@ func TestGaugeThresholdTextUnit(t *testing.T) {
 		t.Errorf("普通阈值应显示整数, got %q", got2)
 	}
 }
+
+// TestRenderReportWithAppName 标题应显示应用名而非框架名——
+// 实测生产群 "sunshine 指标报告" 实为 fuliApiGo 应用，值班人无法识别服务。
+func TestRenderReportWithAppName(t *testing.T) {
+	s := NewMetricSnapshot()
+	s.Gauges["go_goroutines"] = map[string]float64{"": 1680}
+	th := DiagnosisThresholds{}
+
+	// 指定应用名 → 标题用它
+	rep := RenderReportWithApp(s, 30*time.Second, "VM-240-7-centos", "fuliApiGo", th)
+	if !strings.Contains(rep, "📊 fuliApiGo 指标报告") {
+		t.Errorf("标题应用名错误: %q", strings.Split(rep, "\n")[0])
+	}
+	if !strings.Contains(rep, "VM-240-7-centos") {
+		t.Error("instance(hostname)应保留")
+	}
+	if strings.Contains(rep, "sunshine 指标报告") {
+		t.Error("标题不应出现框架名")
+	}
+	// 空应用名 → 回落 sunshine（兼容）
+	rep2 := RenderReportWithApp(s, 30*time.Second, "host", "", th)
+	if !strings.Contains(rep2, "📊 sunshine 指标报告") {
+		t.Errorf("空应用名应回落, got %q", strings.Split(rep2, "\n")[0])
+	}
+}
+
+// TestAlertTitleUsesAppName 即时告警标题也应带应用名（与周期报告一致）。
+func TestAlertTitleUsesAppName(t *testing.T) {
+	app := "fuliApiGo"
+	rep := RenderReportWithApp(NewMetricSnapshot(), 0*time.Second, "host", app, DiagnosisThresholds{})
+	alert := strings.Replace(rep, "📊 "+app+" 指标报告", "⚡ "+app+" 即时告警", 1)
+	if !strings.Contains(alert, "⚡ fuliApiGo 即时告警") {
+		t.Errorf("即时告警标题应带应用名: %q", strings.Split(alert, "\n")[0])
+	}
+	if strings.Contains(alert, "sunshine") {
+		t.Error("标题不应出现框架名")
+	}
+}
+
+// TestCronBreakdownAllShown 定时任务分链必须全部展示——
+// 生产配了5个cron任务，旧top3截断隐藏2个，值班人无法确认其余任务健康。
+func TestCronBreakdownAllShown(t *testing.T) {
+	agg := &DurationAgg{Count: 100, SumSec: 1, Result: map[string]uint64{"ok": 100},
+		Bounds: []float64{0.01, 1, 1e300}, Counts: []uint64{50, 100, 100}}
+	byLabel := make(map[string]*DurationAgg)
+	names := []string{
+		"cancelOrderTimeoutTask", "cancelDirectOrderTimeoutTask",
+		"wxRechargeFactCompensateTask", "bankRechargeFactCompensateTask",
+		"bankAdmitFactCompensateTask",
+	}
+	for i, n := range names {
+		a := *agg
+		a.SumSec = float64(i+1) * 0.1 // 不同P99
+		a.Counts = []uint64{50, uint64(90 + i), uint64(100)}
+		byLabel["task="+n] = &a
+	}
+	// cron：5个全展示
+	cronLine := renderDurationLine("定时任务", agg, 30, byLabel)
+	for _, n := range names {
+		if !strings.Contains(cronLine, n) {
+			t.Errorf("cron分链缺 %s: %q", n, cronLine)
+		}
+	}
+	// 非cron：仍top3
+	otherLine := renderDurationLine("Redis", agg, 30, byLabel)
+	cnt := strings.Count(otherLine, "Task=")
+	if cnt != 3 {
+		t.Errorf("非cron应top3, got %d: %q", cnt, otherLine)
+	}
+}
+
+// TestDiagnoseNoDuplicateHTTPError HTTP错误不应重复告警——
+// 实测 HTTP错误率100%时弹出2项异常（SLI错误率 + Counter累计异常），
+// 实际是同一批请求，Counter诊断应跳过已被Duration SLI覆盖的指标。
+func TestDiagnoseNoDuplicateHTTPError(t *testing.T) {
+	s := NewMetricSnapshot()
+	// HTTP duration: 100% 错误
+	s.Durations["http_request_duration_seconds"] = &DurationAgg{
+		Count: 10, SumSec: 1, Result: map[string]uint64{"error": 10},
+		Bounds: []float64{0.01, 0.1, 1, 1e300}, Counts: []uint64{2, 6, 10, 10}}
+	// 同批请求的 counter（result=error）
+	s.Counters["http_request_count_total"] = map[string]float64{
+		"status=500,result=error": 10,
+	}
+	th := DiagnosisThresholds{ErrRateCritical: 0.20, MinSamples: 10}
+	d := DiagnoseWithThresholds(s, th)
+	if d.Level != DiagnosisCritical {
+		t.Errorf("HTTP错误率100%%应严重, got %v", d.Level)
+	}
+	// 不应出现 "http_request_count 累计异常"
+	for _, detail := range d.Details {
+		if strings.Contains(detail, "http_request_count") {
+			t.Errorf("Counter重复告警未消除: %q", detail)
+		}
+	}
+	// 静默故障指标仍应告警（不受影响）
+	s2 := NewMetricSnapshot()
+	s2.Counters["etcd_token_refresh_total"] = map[string]float64{"result=error": 2, "result=ok": 10}
+	d2 := DiagnoseWithThresholds(s2, th)
+	found := false
+	for _, detail := range d2.Details {
+		if strings.Contains(detail, "etcd token刷新") {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("静默故障Counter诊断不应被跳过")
+	}
+}

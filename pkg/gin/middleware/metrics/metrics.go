@@ -124,11 +124,12 @@ func Metrics(r *gin.Engine, opts ...Option) gin.HandlerFunc {
 			respSize = 0
 		}
 
-		// 统一口径：result=ok/error（4xx/5xx=error）
-		result := "ok"
-		if c.Writer.Status() >= 400 {
-			result = "error"
-		}
+		// 可用性 SLI 口径：仅 5xx=error（系统故障）。
+		// 【大厂标准】4xx（未登录401/订单不存在404/参数错400）是业务正常拒绝，
+		// 系统工作正常——算进错误率会拉低可用性、制造告警疲劳，
+		// 真正故障（5xx）来时反而被淹没。429限流是主动保护，也不算故障。
+		// 4xx 分布仍可通过 status label 下钻观察，不丢失可观测性。
+		result := resultForStatus(c.Writer.Status())
 
 		// 高基数防护：path 必须用路由模板（如 /users/:id）而非原始路径
 		// （/users/12345 会为每个 ID 创建一条 series，撑爆 Prometheus）。
@@ -143,4 +144,15 @@ func Metrics(r *gin.Engine, opts ...Option) gin.HandlerFunc {
 		reqSizeBytes.WithLabelValues(lvs...).Observe(calcRequestSize(c.Request))
 		respSizeBytes.WithLabelValues(lvs...).Observe(float64(respSize))
 	}
+}
+
+// resultForStatus 按可用性 SLI 口径判定请求结果：
+// 仅 5xx（系统故障）= error；4xx（业务正常拒绝：未登录/订单不存在/参数错）
+// 和 429（限流保护）都不算系统错误。
+// status label 保留原始状态码，业务异常仍可下钻观察，不丢失可观测性。
+func resultForStatus(status int) string {
+	if status >= 500 {
+		return "error"
+	}
+	return "ok"
 }

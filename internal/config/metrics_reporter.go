@@ -45,6 +45,8 @@ func StartMetricsReporter(opts ...pkgmetrics.ReporterOption) {
 	validateGaugeKeys(cfg.Metrics.GaugeAbove)
 
 	all := buildReporterOptions(cfg.Metrics)
+	// 标题用应用名（app.name）而非框架名——值班人一眼识别"哪个服务"
+	all = append(all, pkgmetrics.WithAppName(cfg.App.Name))
 	// 按 yml 启用的配置段过滤报告指标（配置了的组件都展示，含零值）
 	if comps := detectEnabledComponents(cfg); len(comps) > 0 {
 		all = append(all, pkgmetrics.WithEnabledComponents(comps...))

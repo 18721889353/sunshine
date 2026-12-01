@@ -154,7 +154,8 @@ type Reporter struct {
 	lastPushAt          time.Time                       // 上次推送时间（算窗口标签）
 	lastImmediatePushAt time.Time                       // 上次即时推送时间（防抖）
 	lastFailAt          time.Time                       // 上次推送失败时间（失败退避）
-	instance            string                          // 实例标识
+	instance            string                          // 实例标识（hostname）
+	appName             string                          // 应用名（标题前缀，如 fuliApiGo；空=回落 sunshine）
 	enabledComponents   []string                        // 启用的配置段（周期报告按此展示指标；空=全部）
 	thresholds          DiagnosisThresholds             // 诊断阈值（零值 → 用默认）
 	hook                DiagnosisHook                   // 业务定制诊断钩子（nil → 走框架通用诊断）
@@ -253,6 +254,15 @@ func validateThresholds(th DiagnosisThresholds) {
 func WithEnabledComponents(comps ...string) ReporterOption {
 	return func(r *Reporter) {
 		r.enabledComponents = comps
+	}
+}
+
+// WithAppName 设置报告标题中的应用名（如 fuliApiGo）。
+// 未设置时回落 "sunshine"（框架名，向后兼容），但应用接入时【应设置】——
+// 标题应显示"哪个服务"，instance(hostname) 显示"哪台机器"。
+func WithAppName(name string) ReporterOption {
+	return func(r *Reporter) {
+		r.appName = name
 	}
 }
 
@@ -502,7 +512,7 @@ func (r *Reporter) pushReportOnce() {
 	delta := WindowDeltaMetric(r.prev, cur)
 	window := r.windowSinceLastPush()
 	diag := r.diagnose(delta)
-	text := mergeDiagnosisIntoReport(RenderReport(delta, window, r.instance, r.thresholds, r.enabledComponents...), diag, delta, window.Seconds())
+	text := mergeDiagnosisIntoReport(RenderReportWithApp(delta, window, r.instance, r.appName, r.thresholds, r.enabledComponents...), diag, delta, window.Seconds())
 
 	if err := r.push(text, ReportTypePeriodic, diag.Level); err != nil {
 		logWarnf("push failed, window kept for retry: %s", err)
@@ -591,10 +601,14 @@ func (r *Reporter) fastCheck() {
 	}
 
 	window := r.windowSinceLastPush()
-	text := mergeDiagnosisIntoReport(RenderReport(delta, window, r.instance, r.thresholds, r.enabledComponents...), diag, delta, window.Seconds())
+	text := mergeDiagnosisIntoReport(RenderReportWithApp(delta, window, r.instance, r.appName, r.thresholds, r.enabledComponents...), diag, delta, window.Seconds())
 	// 即时告警标题与周期报告区分——两者窗口语义不同（本条=距上次推送，
 	// 周期=固定间隔），混用"指标报告·近0秒"会让值班人困惑"为何0秒"。
-	text = strings.Replace(text, "📊 sunshine 指标报告", "⚡ sunshine 即时告警", 1)
+	appLabel := r.appName
+	if appLabel == "" {
+		appLabel = "sunshine"
+	}
+	text = strings.Replace(text, "📊 "+appLabel+" 指标报告", "⚡ "+appLabel+" 即时告警", 1)
 	if err := r.push(text, ReportTypeAlert, diag.Level); err != nil {
 		logWarnf("immediate push failed, will retry: %s", err)
 		r.lastFailAt = time.Now()

@@ -254,7 +254,19 @@ func DiagnoseWithThresholds(s *MetricSnapshot, th DiagnosisThresholds) Diagnosis
 		counterNames = append(counterNames, name)
 	}
 	sort.Strings(counterNames)
+	// 【跳过已有 Histogram SLI 覆盖的 Counter】http_request_count_total /
+	// grpc_server_handling_count_total 的 result=error 与对应 Duration Histogram
+	// 是同一批请求——错误率已由 SLI 诊断覆盖并判级（更精确，有阈值）。
+	// Counter 再报一次"累计异常N次"属重复告警，会让值班人误以为两类问题
+	// （实测 HTTP 错误率100%同时弹出2项异常）。Counter 诊断专注静默故障指标。
+	sliCoveredCounters := map[string]bool{
+		"http_request_count":         true,
+		"grpc_server_handling_count": true,
+	}
 	for _, name := range counterNames {
+		if sliCoveredCounters[metricBase(name)] {
+			continue // 错误率已由 Duration SLI 诊断覆盖，避免重复告警
+		}
 		cm := s.Counters[name]
 		var total, errs float64
 		for key, v := range cm {

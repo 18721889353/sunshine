@@ -171,6 +171,13 @@ func metricBase(name string) string {
 // RenderReport 把窗口增量渲染成企业微信文本。
 // window 为窗口时长（算 QPS）；instance 为实例标识。
 func RenderReport(s *MetricSnapshot, window time.Duration, instance string, th DiagnosisThresholds, enabledComponents ...string) string {
+	return RenderReportWithApp(s, window, instance, "sunshine", th, enabledComponents...)
+}
+
+// RenderReportWithApp 与 RenderReport 相同，但标题前缀用应用名（如 fuliApiGo）而非框架名。
+// 【大厂标准】报告标题应标识"哪个服务"，而非"用什么框架写的"——
+// 实测生产群收到 "sunshine 指标报告" 但那是 fuliApiGo 应用，值班人无法一眼识别。
+func RenderReportWithApp(s *MetricSnapshot, window time.Duration, instance, appName string, th DiagnosisThresholds, enabledComponents ...string) string {
 	if s == nil {
 		return "指标快照为空"
 	}
@@ -180,7 +187,10 @@ func RenderReport(s *MetricSnapshot, window time.Duration, instance string, th D
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "📊 sunshine 指标报告 · %s · %s\n", FormatIntervalText(window), instance)
+	if appName == "" {
+		appName = "sunshine" // 兼容：未设置时回落框架名
+	}
+	fmt.Fprintf(&b, "📊 %s 指标报告 · %s · %s\n", appName, FormatIntervalText(window), instance)
 	b.WriteString(strings.Repeat("─", 28) + "\n")
 
 	// 上次推送时间放开头（值班人第一眼看到最近推送，不用翻到运行时分组）
@@ -533,6 +543,11 @@ func renderDurationLine(label string, agg *DurationAgg, sec float64, breakdown m
 	} else if mean := agg.MeanSec(); mean > 0 {
 		line += fmt.Sprintf(" · 均值 %s", FormatMs(mean))
 	}
+	// 定时任务分链全展示：yml 里配了几个任务就显示几条（生产5个），
+	// 不像 Redis/HTTP 有几十条需要 top3 截断——隐藏任务会让值班人无法确认其余任务健康。
+	if label == "定时任务" {
+		return line + renderBreakdown(breakdown, len(breakdown))
+	}
 	return line + renderBreakdown(breakdown)
 }
 
@@ -541,7 +556,11 @@ func renderDurationLine(label string, agg *DurationAgg, sec float64, breakdown m
 //
 // 显示条件：2~6 个 label 组合（1 个无信息量；>6 太细，聚合已够且刷屏），
 // 按 P99 降序取 top3（最慢的链是运维最关心的）。
-func renderBreakdown(byLabel map[string]*DurationAgg) string {
+func renderBreakdown(byLabel map[string]*DurationAgg, maxItems ...int) string {
+	limit := 3 // 默认 top3（最慢的链是运维最关心的）
+	if len(maxItems) > 0 && maxItems[0] > 0 {
+		limit = maxItems[0]
+	}
 	// 按第一个业务维度分组：labelsKey 含 result/status 等次要维度，
 	// 直接用完整 key 会把同一条链（如 entry=api 的 ok/error）拆成多条。
 	// 同维度合并桶后再算 P99，才是"每条链的真实耗时分布"。
@@ -564,7 +583,12 @@ func renderBreakdown(byLabel map[string]*DurationAgg) string {
 		mergeDurationAgg(dst, agg)
 	}
 	n := len(merged)
-	if n < 2 || n > 6 {
+	// 门槛跟 limit 走：cron 全展示时允许更多链（如 5 个定时任务）
+	maxGroup := 6
+	if limit > maxGroup {
+		maxGroup = limit
+	}
+	if n < 2 || n > maxGroup {
 		return ""
 	}
 	type kv struct {
@@ -581,8 +605,8 @@ func renderBreakdown(byLabel map[string]*DurationAgg) string {
 		return ""
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].p99 > items[j].p99 })
-	if len(items) > 3 {
-		items = items[:3]
+	if len(items) > limit {
+		items = items[:limit]
 	}
 	parts := make([]string, 0, len(items))
 	for _, it := range items {
