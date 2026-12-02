@@ -7,7 +7,9 @@
 package errcode
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
 	"strings"
@@ -341,11 +343,34 @@ func (resp *defaultResponse) respondWithHTTPCode(c *gin.Context, httpCode int) {
 }
 
 // ParamError 参数错误响应，默认使用 errcode.InvalidParams 的错误码和消息，可通过 ResponseFormat 覆盖
-func (resp *defaultResponse) ParamError(c *gin.Context, _ error) {
+func (resp *defaultResponse) ParamError(c *gin.Context, bindErr error) {
 	f := currentFormat()
 	code := orDefaultCode(f.ParamErrorCode, InvalidParams.Code())
 	msg := orDefault(f.ParamErrorMsg, InvalidParams.Msg())
+	// 客户端传参错误给出具体字段+期望类型，排障无需翻服务端日志。
+	if detail := paramErrorDetail(bindErr); detail != "" {
+		msg = detail
+	}
 	resp.response(c, http.StatusOK, code, msg, nil)
+}
+
+// paramErrorDetail 从 JSON 绑定错误提取字段+类型 → "参数 mult_coupon_id 类型错误，应为 uint64"。
+func paramErrorDetail(err error) string {
+	if err == nil {
+		return ""
+	}
+	var typeErr *json.UnmarshalTypeError
+	if !errors.As(err, &typeErr) || typeErr.Field == "" {
+		return ""
+	}
+	field := typeErr.Field
+	if i := strings.LastIndexByte(field, '.'); i >= 0 {
+		field = field[i+1:]
+	}
+	if typeErr.Type == nil || typeErr.Type.String() == "" {
+		return ""
+	}
+	return fmt.Sprintf("参数 %s 类型错误，应为 %s", field, typeErr.Type.String())
 }
 
 // Error 错误响应入口，根据配置选择 RPC 或 HTTP 处理分支
@@ -444,7 +469,8 @@ func (resp *defaultResponse) handleRPCError(c *gin.Context, err error) bool {
 		if code == -1 {
 			resp.response(c, http.StatusOK, -1, "unknown error", nil)
 		} else {
-			resp.response(c, http.StatusOK, code, msg, nil)
+			// pgv 校验错误中文化（错误链经 gRPC 已断成字符串）
+			resp.response(c, http.StatusOK, code, LocalizeValidationMsg(msg), nil)
 		}
 		return false
 	}
@@ -473,7 +499,7 @@ func (resp *defaultResponse) handleRPCError(c *gin.Context, err error) bool {
 	}
 
 	// 默认：返回 200 OK，body 中包含业务错误码
-	resp.response(c, http.StatusOK, int(stCode), st.Message(), nil)
+	resp.response(c, http.StatusOK, int(stCode), LocalizeValidationMsg(st.Message()), nil)
 	return false
 }
 

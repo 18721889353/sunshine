@@ -66,3 +66,38 @@ func TestSplitReport(t *testing.T) {
 		}
 	}
 }
+
+// TestSplitReport_NoSecondTruncation 回归：报告总长略超1800时，
+// headerReserve 不足会导致拆后第1条仍超限→pushSingle二次截断→末尾丢"…"。
+// 实测 1832字节 + 长标题(fuliApiGo/VM-240-7-centos/近299秒) 踩坑。
+func TestSplitReport_NoSecondTruncation(t *testing.T) {
+	// 构造与实测类似的报告：长标题 + 中等长度行，总长约1832字节
+	var b strings.Builder
+	b.WriteString("📊 fuliApiGo 指标报告 · 近299秒 · VM-240-7-centos\n")
+	b.WriteString("✅ 正常 · 入口 QPS 0.0 · 可用性 100.00% · P99 23.9ms（样本7<10，KPI仅供参考）\n")
+	b.WriteString("────────────────────────────\n")
+	for i := 0; i < 20; i++ {
+		b.WriteString(fmt.Sprintf("  【组件%d】QPS 0.3 · 错误 0.00%% · P99 79.3ms · 分链 /api/order/create=87.0ms, /api/order/getCard=71.5ms\n", i))
+	}
+	b.WriteString("  http_request_count_total: 7 次 · 200=7 · 401=1 · 403=1 · 500=1\n")
+	content := b.String()
+	t.Logf("原始报告=%d字节", len(content))
+
+	parts := splitReport(content, maxContentLen)
+	if len(parts) < 2 {
+		t.Fatalf("应拆多条, got %d", len(parts))
+	}
+	for i, p := range parts {
+		if len(p) > maxContentLen {
+			t.Errorf("第%d条超限: %d > %d", i+1, len(p), maxContentLen)
+		}
+		if strings.Contains(p, "…") {
+			t.Errorf("第%d条含二次截断省略号: ...%s", i+1, p[max(0, len(p)-40):])
+		}
+	}
+	// 末尾内容必须完整保留（不再丢 500=1）
+	joined := strings.Join(parts, "\n")
+	if !strings.Contains(joined, "500=1") {
+		t.Error("末尾状态分布丢失（二次截断）")
+	}
+}

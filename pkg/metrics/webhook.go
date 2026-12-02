@@ -93,8 +93,11 @@ func splitReport(content string, maxBytes int) []string {
 		return []string{content}
 	}
 	lines := strings.Split(content, "\n")
-	// 预留标识前缀空间："📊 指标报告 (99/99)\n" 约 40 字节
-	const headerReserve = 64
+	// 预留标识前缀空间：实际标题含应用名+窗口+hostname+ (i/N)，
+	// 实测 "📊 fuliApiGo 指标报告 · 近299秒 · VM-240-7-centos (1/2)\n" ≈ 67 字节。
+	// 旧值64预留不足 → 拆后第1条超1800 → pushSingle二次截断 → 末尾丢 "…"（踩坑）。
+	// 用256覆盖长hostname/应用名，宁可多拆一条也不截字。
+	const headerReserve = 256
 	budget := maxBytes - headerReserve
 	var parts [][]string
 	var cur []string
@@ -146,6 +149,37 @@ func splitReport(content string, maxBytes int) []string {
 			body = fmt.Sprintf("%s (%d/%d) 续%s%s", title, i+1, total, "\n", body)
 		}
 		out = append(out, body)
+	}
+	// 硬校验：标识加完后仍超限则说明 headerReserve 不够，按行边界二次切分，
+	// 保证每条严格 ≤ maxBytes —— pushSingle 的 truncateUTF8 只作最后防线，不应触发。
+	final := make([]string, 0, len(out))
+	for _, part := range out {
+		if len(part) <= maxBytes {
+			final = append(final, part)
+			continue
+		}
+		final = append(final, splitOversized(part, maxBytes)...)
+	}
+	return final
+}
+
+// splitOversized 按行边界把单条超限文本再切（防御性兜底）。
+func splitOversized(text string, maxBytes int) []string {
+	lines := strings.Split(text, "\n")
+	var out []string
+	var cur []string
+	curLen := 0
+	for _, line := range lines {
+		need := len(line) + 1
+		if curLen+need > maxBytes && len(cur) > 0 {
+			out = append(out, strings.Join(cur, "\n"))
+			cur, curLen = nil, 0
+		}
+		cur = append(cur, line)
+		curLen += need
+	}
+	if len(cur) > 0 {
+		out = append(out, strings.Join(cur, "\n"))
 	}
 	return out
 }
