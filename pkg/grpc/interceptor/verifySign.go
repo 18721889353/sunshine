@@ -198,10 +198,6 @@ func verifySign(ctx context.Context, req interface{}, o *signOption) (context.Co
 	if !ok {
 		return ctx, status.Errorf(codes.InvalidArgument, "sign must be string")
 	}
-	// 调试模式：若签名为 "debug" 则直接放行（方便开发测试）
-	if signStr == "debug" {
-		return ctx, nil
-	}
 	if signStr == "" {
 		return ctx, status.Errorf(codes.InvalidArgument, "sign is empty")
 	}

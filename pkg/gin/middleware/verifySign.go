@@ -203,10 +203,6 @@ func verifySign(ctx *gin.Context, o *signOptions) error {
 	if !ok {
 		return errors.New("sign must be string")
 	}
-	// 调试模式：若签名为 "debug" 则直接放行（方便开发测试）
-	if sign == "debug" {
-		return nil
-	}
 	if sign == "" {
 		return errors.New("sign is empty")
 	}
