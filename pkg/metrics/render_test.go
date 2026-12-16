@@ -356,3 +356,23 @@ func TestFormatBytes_Extremes(t *testing.T) {
 		t.Errorf("1.0MB, got %q", got)
 	}
 }
+
+// TestIsKnownGaugeKey 守护启动期配置校验：gaugeAbove 的 key 写错时阈值会
+// 静默失效（曾实测 heap_alloc_bytes vs alloc_bytes，1GB 阈值完全不生效）。
+// 该函数此前覆盖率 0%。
+func TestIsKnownGaugeKey(t *testing.T) {
+	for _, key := range []string{
+		"go_goroutines", "db_pool_in_use_connections", "go_memstats_alloc_bytes",
+	} {
+		if !IsKnownGaugeKey(key) {
+			t.Errorf("已知指标 %q 应通过校验", key)
+		}
+	}
+	for _, key := range []string{
+		"", "go_memstats_heap_alloc_bytes", "definitely_not_a_metric",
+	} {
+		if IsKnownGaugeKey(key) {
+			t.Errorf("未知指标 %q 不应通过校验", key)
+		}
+	}
+}

@@ -144,6 +144,22 @@ type EtcdServer struct {
 	Addrs []string `yaml:"addrs" json:"addrs"`
 }
 
+type Metrics struct {
+	AlertConvergeSec     int             `yaml:"alertConvergeSec" json:"alertConvergeSec"`
+	AvailabilityCritical float64         `yaml:"availabilityCritical" json:"availabilityCritical"`
+	AvailabilityWarn     float64         `yaml:"availabilityWarn" json:"availabilityWarn"`
+	BurnRateAlerting     bool            `yaml:"burnRateAlerting" json:"burnRateAlerting"`
+	CounterRateWarn      int             `yaml:"counterRateWarn" json:"counterRateWarn"`
+	Enabled              bool            `yaml:"enabled" json:"enabled"`
+	GaugeAbove           GaugeAbove      `yaml:"gaugeAbove" json:"gaugeAbove"`
+	IntervalSec          int             `yaml:"intervalSec" json:"intervalSec"`
+	LatencyP99Critical   float64         `yaml:"latencyP99Critical" json:"latencyP99Critical"`
+	LatencyP99Warn       float64         `yaml:"latencyP99Warn" json:"latencyP99Warn"`
+	MinSamples           int             `yaml:"minSamples" json:"minSamples"`
+	NightTimezone        string          `yaml:"nightTimezone" json:"nightTimezone"`
+	WebhookRoutes        []WebhookRoutes `yaml:"webhookRoutes" json:"webhookRoutes"`
+}
+
 type Upgrade struct {
 	AllowedOrigins    []interface{} `yaml:"allowedOrigins" json:"allowedOrigins"`
 	Cors              bool          `yaml:"cors" json:"cors"`
@@ -214,18 +230,6 @@ type ExchangeDeclareOptions struct {
 	Durable    bool `yaml:"durable" json:"durable"`
 	Internal   bool `yaml:"internal" json:"internal"`
 	NoWait     bool `yaml:"noWait" json:"noWait"`
-}
-
-type Metrics struct {
-	AvailabilityCritical float64         `yaml:"availabilityCritical" json:"availabilityCritical"`
-	AvailabilityWarn     float64         `yaml:"availabilityWarn" json:"availabilityWarn"`
-	Enabled              bool            `yaml:"enabled" json:"enabled"`
-	GaugeAbove           GaugeAbove      `yaml:"gaugeAbove" json:"gaugeAbove"`
-	IntervalSec          int             `yaml:"intervalSec" json:"intervalSec"`
-	LatencyP99Critical   float64         `yaml:"latencyP99Critical" json:"latencyP99Critical"`
-	LatencyP99Warn       float64         `yaml:"latencyP99Warn" json:"latencyP99Warn"`
-	MinSamples           int             `yaml:"minSamples" json:"minSamples"`
-	WebhookRoutes        []WebhookRoutes `yaml:"webhookRoutes" json:"webhookRoutes"`
 }
 
 type EtcdRegistry struct {

@@ -147,6 +147,15 @@ metrics:
   latencyP99Warn: 1.0          # P99延迟警告目标(秒), 默认1.0s
   latencyP99Critical: 5.0      # P99延迟严重目标(秒), 默认5.0s
   minSamples: 10               # 最小样本数, 默认10(样本太少不诊断防刷告警)
+  # Counter 静默故障速率阈值(次/分钟)：仅周期报告链(>=30s 长窗口)按速率抑制；5s 快巡链恒不抑制(出现即告警，不漏报)
+  # 不配置=用框架基线(3)；正数=覆盖；负数/NaN/Inf 是配置错误，回落基线并留启动 WARN
+  counterRateWarn: 3
+  # 告警指纹收敛窗口(秒)：不配置/0=不收敛(默认，每次异常复发都告警)；正数=收敛窗口(同一异常恢复后短时间内复发不重复推，critical 不收敛)；负数=显式关闭
+  alertConvergeSec: 0
+  # 多窗口 BurnRate 告警：短窗5m+长窗1h同时超14.4x才触发；false=只在周期报告展示(不进告警正文)
+  burnRateAlerting: false
+  # 夜间误报率 KPI 判定时区(IANA名, 如 Asia/Shanghai)：空=服务器本地时区；UTC服务器+东八区值班人必须配置
+  nightTimezone: "Asia/Shanghai"
   # Gauge 阈值告警（key=指标名, value=above 阈值）：值超过阈值即告警。
   # 不填或空对象=用 componentSpecs 内置默认值（不等于关闭告警）。
   # ═══════════════════════════════════════════════════════════════════════

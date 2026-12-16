@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/18721889353/sunshine/pkg/logger"
 
@@ -36,13 +37,16 @@ func StartMetricsReporter(opts ...pkgmetrics.ReporterOption) {
 
 	// 总开关关闭：不启动报告器（与采集端装配行为一致，避免残缺报告外发）
 	if !cfg.Metrics.Enabled {
-		logReportDisabled("metrics.enabled=false（指标体系总开关关闭，报告器不启动）")
+		logReportDisabled("metrics.enabled=false（指标体系总开关关闭，报告器不启动；" +
+			"若生产使用配置中心，请确认 Nacos 已下发 metrics 段）")
 		return
 	}
 
 	// 配置防御：gaugeAbove key 必须匹配已知指标，否则阈值静默失效
 	// （曾实测 heap_alloc_bytes vs alloc_bytes 不匹配，1GB 阈值完全不生效）
 	validateGaugeKeys(cfg.Metrics.GaugeAbove)
+	// 配置发布链路检测：只发版不同步配置中心时，改造会静默零效果（见函数注释）。
+	warnIfMetricsConfigStale(cfg.Metrics)
 
 	all := buildReporterOptions(cfg.Metrics)
 	// 标题用应用名（app.name）而非框架名——值班人一眼识别"哪个服务"
@@ -88,6 +92,71 @@ func logReportDisabled(reason string) {
 	logger.WarnWithCtx(context.Background(), "[metrics-report] 指标报告未启动", logger.String("reason", reason))
 }
 
+// warnIfMetricsConfigStale 检测"代码已升级、配置中心仍是旧版配置"。
+//
+// 【为什么必须有】生产容器以 -enable-cc -c configs/fuliApiGo_cc.yml 启动，
+// 完整业务配置由 Nacos 下发；本地 configs/fuliApiGo.yml 被 .gitignore 忽略，
+// 既不入库也不参与生产启动。若运维只发版、没同步 Nacos 的 metrics 段，
+// 治理改造（速率阈值 / 收敛 / 夜间时区 / BurnRate / 告警群拆分）会静默
+// 回落默认值甚至完全不启用——群里看似正常，实际改造零效果。
+// 只留 WARN 不阻断：零值是"用框架默认"的合法语义，不能据此判定故障。
+func warnIfMetricsConfigStale(cfg Metrics) {
+	for _, hint := range staleConfigHints(cfg) {
+		logger.WarnWithCtx(context.Background(), "[metrics-report] "+hint,
+			logger.String("hint", "同步配置中心的 metrics 段后重启"))
+	}
+}
+
+// staleConfigHints 返回"配置疑似未同步"的提示列表（纯函数，便于回归测试）。
+// 只提示不判故障：字段零值是"用框架默认"的合法语义。
+func staleConfigHints(cfg Metrics) []string {
+	var hints []string
+	if cfg.CounterRateWarn == 0 && cfg.AlertConvergeSec == 0 &&
+		!cfg.BurnRateAlerting && strings.TrimSpace(cfg.NightTimezone) == "" {
+		hints = append(hints, "metrics 治理字段均未配置（counterRateWarn=框架基线3次/分·仅周期链/"+
+			"alertConvergeSec=不收敛/burnRateAlerting=false/nightTimezone=本地时区）：若需调整速率阈值、"+
+			"启用指纹收敛或夜间时区，请同步新版 metrics 段到配置中心(Nacos)")
+	}
+
+	// 分级路由失效检测：显式区分 periodic/alert 却指向同一 URL（历史缺陷，
+	// 配置中心可能仍保留旧值）。URL 含 key 凭据，绝不打印原值。
+	periodic := make(map[string]bool)
+	alert := make(map[string]bool)
+	for _, r := range cfg.WebhookRoutes {
+		// types 留空 = 不限制维度，运行时同时命中 periodic 与 alert（与
+		// WebhookRoute.matches 的空值语义一致）。检测必须按运行语义归类：
+		// 否则「单一兜底路由混跑」这一最常见形态会漏检，造成「显式混跑
+		// types:[periodic,alert] 被告警、语义等价的 types 留空却不告警」的
+		// 检测不一致。
+		isPeriodic := len(r.Types) == 0
+		isAlert := len(r.Types) == 0
+		for _, t := range r.Types {
+			if t == pkgmetrics.ReportTypePeriodic {
+				isPeriodic = true
+			}
+			if t == pkgmetrics.ReportTypeAlert {
+				isAlert = true
+			}
+		}
+		for _, u := range r.Urls {
+			if isPeriodic {
+				periodic[u] = true
+			}
+			if isAlert {
+				alert[u] = true
+			}
+		}
+	}
+	for u := range alert {
+		if periodic[u] {
+			hints = append(hints, "周期报告与异常告警指向同一 webhook，分级路由失效；"+
+				"请为 alert 路由配置独立机器人 key（URL 含凭据，不打印原值）")
+			break
+		}
+	}
+	return hints
+}
+
 // StopMetricsReporter 停止指标报告器并等待在途推送结束（幂等）。
 // 优雅关闭时调用：不中断正在推送的报告，避免半截消息。
 func StopMetricsReporter() {
@@ -102,7 +171,16 @@ func validateGaugeKeys(g GaugeAbove) {
 	if v.Kind() != reflect.Struct {
 		return
 	}
-	t := reflect.TypeOf(g)
+	validateGaugeFields(v)
+}
+
+// validateGaugeFields 校验数值字段 key 是否匹配已知指标（抽出便于测试 float 分支）。
+// 字段可能是 int（生成器整数推断）或 float64（yml 写小数时的推断），
+// 打印值必须统一转 float64——reflect.Value.Int() 对 float64 会 panic，
+// 而启动期 panic 会让整个服务起不来（buildGaugeAbove 同样用 Convert 处理两类 kind）。
+func validateGaugeFields(v reflect.Value) {
+	t := v.Type()
+	floatType := reflect.TypeOf(float64(0))
 	for i := 0; i < v.NumField(); i++ {
 		f := v.Field(i)
 		if (f.Kind() != reflect.Float64 && f.Kind() != reflect.Int && f.Kind() != reflect.Int64) || f.IsZero() {
@@ -114,7 +192,7 @@ func validateGaugeKeys(g GaugeAbove) {
 		}
 		if !pkgmetrics.IsKnownGaugeKey(key) {
 			logger.WarnWithCtx(context.Background(), "[metrics-report] gaugeAbove key 与已知指标不匹配，阈值将不生效",
-				logger.String("key", key), logger.Any("value", f.Int()))
+				logger.String("key", key), logger.Any("value", f.Convert(floatType).Float()))
 		}
 	}
 }
@@ -125,6 +203,21 @@ func validateGaugeKeys(g GaugeAbove) {
 // 但显式区分，便于测试断言"是否覆盖"）。
 func buildReporterOptions(cfg Metrics) []pkgmetrics.ReporterOption {
 	opts := []pkgmetrics.ReporterOption{pkgmetrics.WithWebhookRoutes(buildWebhookRoutes(cfg.WebhookRoutes))}
+	// 告警治理：收敛窗口与 BurnRate 告警开关（0=不收敛；正数=收敛窗口秒数；负数按不收敛处理）
+	if cfg.AlertConvergeSec != 0 {
+		opts = append(opts, pkgmetrics.WithAlertConvergeWindow(time.Duration(cfg.AlertConvergeSec)*time.Second))
+	}
+	if cfg.BurnRateAlerting {
+		opts = append(opts, pkgmetrics.WithBurnRateAlerting(true))
+	}
+	if tz := strings.TrimSpace(cfg.NightTimezone); tz != "" {
+		if loc, err := time.LoadLocation(tz); err != nil {
+			logger.WarnWithCtx(context.Background(), "[metrics-report] nightTimezone 无法加载，夜间判定回落服务器本地时区",
+				logger.String("timezone", tz), logger.Any("error", err))
+		} else {
+			opts = append(opts, pkgmetrics.WithNightTimezone(loc))
+		}
+	}
 	th, overridden := buildThresholds(cfg)
 	if overridden {
 		opts = append(opts, pkgmetrics.WithDiagnosisThresholds(th))
@@ -137,10 +230,12 @@ func buildWebhookRoutes(cfgRoutes []WebhookRoutes) []pkgmetrics.WebhookRoute {
 	routes := make([]pkgmetrics.WebhookRoute, 0, len(cfgRoutes))
 	for _, r := range cfgRoutes {
 		routes = append(routes, pkgmetrics.WebhookRoute{
-			Types:    r.Types,
-			Levels:   r.Levels,
-			Urls:     r.Urls,
-			Mentions: toStringSlice(r.Mentions), // 生成器对 mentions 产出 []interface{}
+			Types:  r.Types,
+			Levels: r.Levels,
+			Urls:   r.Urls,
+			// 生成器对 mentions 的产出类型随 yml 内容变化（[]interface{} 或 []string），
+			// 统一经 toStringSlice 转换，保证模板对两种生成类型都能编译。
+			Mentions: toStringSlice(r.Mentions),
 		})
 	}
 	return routes
@@ -181,6 +276,11 @@ func buildThresholds(cfg Metrics) (pkgmetrics.DiagnosisThresholds, bool) {
 	}
 	th.P99Warn = cfg.LatencyP99Warn
 	th.P99Critical = cfg.LatencyP99Critical
+	// 配置侧由 make update-config 从 YAML 生成：YAML 整数值（如 3）会被
+	// jy2struct 推断为 int，小数（如 0.5）才是 float64。框架侧阈值必须是 float64
+	// （需表达 0.5 次/分这类小数阈值，且 normalize 要处理 NaN/Inf），故此处显式
+	// 转换——int 与 float64 均可编译，避免生成器类型推断变化再次打断构建。
+	th.CounterRateWarn = float64(cfg.CounterRateWarn)
 	if cfg.MinSamples > 0 {
 		th.MinSamples = uint64(cfg.MinSamples)
 	}
@@ -189,26 +289,41 @@ func buildThresholds(cfg Metrics) (pkgmetrics.DiagnosisThresholds, bool) {
 	th.GaugeAbove = buildGaugeAbove(cfg.GaugeAbove)
 	overridden := cfg.AvailabilityWarn != 0 || cfg.AvailabilityCritical != 0 ||
 		cfg.LatencyP99Warn != 0 || cfg.LatencyP99Critical != 0 || cfg.MinSamples > 0 ||
-		len(th.GaugeAbove) > 0
+		cfg.CounterRateWarn != 0 || len(th.GaugeAbove) > 0
 	return th, overridden
 }
 
-// toStringSlice 把 []interface{} 转 []string（生成器对混合类型数组产出 interface{}）。
-func toStringSlice(v []interface{}) []string {
-	if len(v) == 0 {
+// toStringSlice 把生成器产出的 mentions 切片统一转 []string。
+// 参数用 any 而非具体类型：生成器对 mentions 的产出类型随 yml 内容变化
+// （空数组 [] → []interface{}、字符串数组 ["@all"] → []string），
+// 模板文件必须对两种生成类型都能编译，否则某侧重新 update-config 后即断构建。
+func toStringSlice(v any) []string {
+	switch t := v.(type) {
+	case nil:
+		return nil
+	case []string:
+		return t
+	case []interface{}:
+		if len(t) == 0 {
+			return nil
+		}
+		out := make([]string, 0, len(t))
+		for _, item := range t {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			} else {
+				// 非字符串元素（如误填数字）静默丢弃会让 @人 失效且无感知
+				logger.WarnWithCtx(context.Background(), "[metrics-report] mentions 含非字符串元素，已忽略",
+					logger.Any("item", item), logger.Any("type", fmt.Sprintf("%T", item)))
+			}
+		}
+		return out
+	default:
+		// 其他生成类型（如 yml 误填数字 → []float64）：不能静默转出错误 @人 列表
+		logger.WarnWithCtx(context.Background(), "[metrics-report] mentions 类型不支持，已忽略",
+			logger.Any("type", fmt.Sprintf("%T", v)))
 		return nil
 	}
-	out := make([]string, 0, len(v))
-	for _, item := range v {
-		if s, ok := item.(string); ok {
-			out = append(out, s)
-		} else {
-			// 非字符串元素（如误填数字）静默丢弃会让 @人 失效且无感知
-			logger.WarnWithCtx(context.Background(), "[metrics-report] mentions 含非字符串元素，已忽略",
-				logger.Any("item", item), logger.Any("type", fmt.Sprintf("%T", item)))
-		}
-	}
-	return out
 }
 
 // buildGaugeAbove 把生成的强类型 GaugeAbove struct 转为 map[key]阈值。

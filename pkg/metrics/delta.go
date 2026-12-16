@@ -60,6 +60,11 @@ func WindowDeltaMetric(prev, cur *MetricSnapshot) *MetricSnapshot {
 	// Summaries：与 Durations 同样做累计差分（sum 单位由指标决定，不参与 P99 诊断）
 	for name, c := range cur.Summaries {
 		p := prev.Summaries[name]
+		if c == nil {
+			// nil 聚合视为"本窗口无数据"：产出零增量，不让 prev 累计值被当成窗口值。
+			delta.Summaries[name] = &DurationAgg{Result: make(map[string]uint64)}
+			continue
+		}
 		if p == nil {
 			delta.Summaries[name] = c.Clone()
 			continue
@@ -86,8 +91,13 @@ func WindowDeltaMetric(prev, cur *MetricSnapshot) *MetricSnapshot {
 }
 
 // deltaDurationAgg 单个 DurationAgg 的窗口差分（累计→窗口）。
-// prev 为 nil（新注册）时整段是窗口增量。
+// prev 为 nil（新注册）时整段是窗口增量；cur 为 nil 时视为"本窗口无数据"
+// 产出零增量（同包 ComputeSLI/ComputeRED/Clone 均允许 map value 为 nil，
+// 差分是两条报告链每轮必经入口，panic 会被 safeRun 吞掉导致报告静默停发）。
 func deltaDurationAgg(c, p *DurationAgg) *DurationAgg {
+	if c == nil {
+		return &DurationAgg{Result: make(map[string]uint64)}
+	}
 	if p == nil {
 		return c.Clone()
 	}
@@ -142,6 +152,10 @@ func (s *MetricSnapshot) Clone() *MetricSnapshot {
 		return NewMetricSnapshot()
 	}
 	c := NewMetricSnapshot()
+	// 窗口元数据必须随快照复制，否则 Clone 产出的快照会静默丢失
+	// "窗口时长 / 是否允许速率抑制"这两个诊断输入。
+	c.WindowSec = s.WindowSec
+	c.RateEligible = s.RateEligible
 	for name, d := range s.Durations {
 		c.Durations[name] = d.Clone()
 	}

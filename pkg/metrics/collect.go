@@ -58,6 +58,16 @@ type MetricSnapshot struct {
 	// 供业务诊断下钻（如按 entry 区分 api/notify 链、按 replica 找最慢副本）——
 	// 聚合口径会把多条链的 P99 混在一起，改变判定语义。
 	DurationsByLabel map[string]map[string]*DurationAgg
+	// WindowSec 本快照覆盖的窗口秒数（0=未知 / 首推全量累计）。
+	// 由报告器在 WindowDeltaMetric 后填入，供 Counter 速率折算使用——
+	// 不传给诊断则无法区分"1 次/5 秒"与"1 次/60 秒"。
+	WindowSec float64
+	// RateEligible 标记本快照的诊断【允许按速率抑制低速率 Counter 故障】。
+	// 只有周期报告链置 true；秒级快巡链恒为 false（出现即告警，不漏报）。
+	// 必须与 WindowSec 分开：快巡窗口累积到 30s+ 并不代表这条链获得了降噪
+	// 授权——用窗口时长去猜链路身份，会让低速持续故障被静默。零值 false 是
+	// 安全默认：未显式授权就不抑制，宁可多告警不可漏告警。
+	RateEligible bool
 }
 
 // NewMetricSnapshot 构造空快照（所有 map 已初始化）。

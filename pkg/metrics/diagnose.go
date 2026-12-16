@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 )
@@ -11,6 +12,12 @@ const (
 	gaugeRuleAbove  = "above"
 	gaugeRuleEqZero = "eqZero"
 )
+
+// counterRateMinWindowSec Counter 按"次/分"折算速率的最小窗口（秒）。
+// 纯数据有效性保护：窗口过短时单次错误换算速率会虚高（1 次/5s = 12 次/分）。
+// 【不是链路分流开关】链路身份由 MetricSnapshot.RateEligible 显式声明：
+// 快巡链恒 false（任何窗口都不抑制），周期链 true 且窗口够长才折算。
+const counterRateMinWindowSec = 30
 
 // ============================================================================
 // 诊断引擎：分析窗口增量，产出诊断结论（code/level/描述）。
@@ -106,6 +113,11 @@ type DiagnosisThresholds struct {
 	// map 使 DiagnosisThresholds 不可比较（不能用 != 判断零值），
 	// 配置层需用显式字段判断，见 internal/config.buildThresholds。
 	GaugeAbove map[string]float64
+	// CounterRateWarn Counter 类静默故障的速率阈值（次/分钟），单一正数语义。
+	// 仅当快照 RateEligible=true（周期报告链）且 WindowSec >= 30 时按速率抑制
+	// 低速率故障；快巡链恒不抑制（出现即告警，不漏报）。
+	// 0 = 用框架基线；负数 / NaN / Inf 是配置错误，回落基线并留启动 WARN。
+	CounterRateWarn float64
 }
 
 // DefaultDiagnosisThresholds 返回大厂常用基线阈值。
@@ -116,6 +128,7 @@ func DefaultDiagnosisThresholds() DiagnosisThresholds {
 		P99Warn:         1.0,
 		P99Critical:     5.0,
 		MinSamples:      10,
+		CounterRateWarn: 3, // 框架基线：周期链低于 3 次/分不告警（快巡链不受影响）
 	}
 }
 
@@ -136,6 +149,13 @@ func (t DiagnosisThresholds) normalize() DiagnosisThresholds {
 	}
 	if t.MinSamples > 0 {
 		d.MinSamples = t.MinSamples
+	}
+	// CounterRateWarn：0=用框架基线；正数才覆盖；负数 / NaN / Inf 一律回落基线
+	// （NaN 不满足 >0，自然回落）。【非有限数必须回落】+Inf 会让
+	// "ratePerMin < 阈值" 恒 true，Counter 静默故障【永不告警】。
+	// 配置层另有启动 WARN，但运行期不能依赖运维看到日志——先兜住行为。
+	if t.CounterRateWarn > 0 && !math.IsInf(t.CounterRateWarn, 0) {
+		d.CounterRateWarn = t.CounterRateWarn
 	}
 	// GaugeAbove 是 map：normalize 从默认值 d 构造，必须显式复制，
 	// 否则配置的 Gauge 阈值在 normalize 时被静默丢弃（配置了等于没配）。
@@ -188,7 +208,96 @@ func DiagnoseWithThresholds(s *MetricSnapshot, th DiagnosisThresholds) Diagnosis
 	var worst = Diagnosis{Level: DiagnosisOK, Code: "ok", Desc: "正常"}
 	var details []string
 
-	// 遍历所有耗时指标，诊断错误率与 P99
+	// 遍历所有耗时指标，诊断错误率与 P99（拆出控制认知复杂度）
+	worst, details = diagnoseDurationSLIs(s, th, worst, details)
+
+	// Counter 类错误诊断：etcd_token_refresh / nacos_config_callback 等
+	// 静默故障指标是 Counter（非 Histogram），上面的 Durations 循环看不到。
+	// 这些是 Phase 1 特意加的"失败静默"指标——只展示不告警违背初衷。
+	// 口径：窗口内出现 result=error 样本即 warn（此类操作低频，偶发错误就值得关注）。
+	counterNames := make([]string, 0, len(s.Counters))
+	for name := range s.Counters {
+		counterNames = append(counterNames, name)
+	}
+	sort.Strings(counterNames)
+	// 【跳过已有 Histogram SLI 覆盖的 Counter】http_request_count_total /
+	// grpc_server_handled_total 的 result=error 与对应 Duration Histogram
+	// 是同一批请求——错误率已由 SLI 诊断覆盖并判级（更精确，有阈值）。
+	// Counter 再报一次"累计异常N次"属重复告警，会让值班人误以为两类问题
+	// （实测 HTTP 错误率100%同时弹出2项异常）。Counter 诊断专注静默故障指标。
+	//
+	// 注意 key 必须写 Counter 的 metricBase：
+	//   HTTP: http_request_count_total  → http_request_count
+	//   gRPC: grpc_server_handled_total → grpc_server_handled
+	// 不能写 Duration Histogram 的 grpc_server_handling_seconds
+	// （base=grpc_server_handling）——那样白名单命中不到 Counter，
+	// gRPC 错误会同时弹"错误率"和"累计异常N次"两条重复告警。
+	sliCoveredCounters := map[string]bool{
+		"http_request_count":  true,
+		"grpc_server_handled": true,
+	}
+	for _, name := range counterNames {
+		if sliCoveredCounters[metricBase(name)] {
+			continue // 错误率已由 Duration SLI 诊断覆盖，避免重复告警
+		}
+		cm := s.Counters[name]
+		var total, errs float64
+		for key, v := range cm {
+			total += v
+			// 精确匹配 result=error（避免 result=error_timeout 等误判）
+			if isErrorLabels(key) {
+				errs += v
+			}
+		}
+		if errs == 0 {
+			continue
+		}
+		base := metricBase(name)
+		// 速率抑制三重门，缺一不可：
+		//   ① RateEligible：只有周期报告链被显式授权降噪；秒级快巡链恒不抑制
+		//      （窗口累积到 30s+ 也不改变身份，避免低速持续故障被静默）。
+		//   ② 阈值有效（>0）：脏值 / 回落由 normalize 兜住。
+		//   ③ WindowSec >= 30：纯数据有效性保护，短窗折算速率会虚高。
+		// 秒级链路的降噪统一交给 alertConvergeSec 指纹收敛 + 30s 防抖；
+		// 未授权时描述不打印"速率"字样，避免伪装成已降噪。
+		var rateNote string
+		if s.RateEligible && th.CounterRateWarn > 0 && s.WindowSec >= counterRateMinWindowSec {
+			ratePerMin := errs * 60 / s.WindowSec
+			if ratePerMin < th.CounterRateWarn {
+				continue
+			}
+			rateNote = fmt.Sprintf("（%.1f 次/分，阈值 %.0f 次/分）", ratePerMin, th.CounterRateWarn)
+		}
+		var desc string
+		if total <= errs {
+			// 只有 error 样本（如 panic_recovered_total / request_timeout_total，
+			// 埋点只记 error 不记 ok）→ 没有失败率分母，显示 100% 会误导。
+			// 改显示累计异常次数，语义准确。
+			desc = fmt.Sprintf("%s 累计异常 %.0f 次", componentLabel(base), errs)
+		} else {
+			failRate := errs / total * 100
+			desc = fmt.Sprintf("%s 失败 %.0f/%.0f 次（%.1f%%）", componentLabel(base), errs, total, failRate)
+		}
+		desc += rateNote
+		d := Diagnosis{
+			Level: DiagnosisWarn,
+			Code:  fmt.Sprintf("%s:counter-error", base),
+			Desc:  desc,
+		}
+		worst = worse(worst, d)
+		details = append(details, d.Desc)
+	}
+
+	worst, details = diagnoseGauges(s, th, worst, details)
+
+	worst.Details = details
+	return worst
+}
+
+// diagnoseDurationSLIs 耗时指标的错误率/P99 诊断（从主诊断函数拆出，控制认知复杂度）。
+// 口径与 ComputeSLI 一致：复用 sliFromAgg，再按 SLO 阈值判级；文案保持旧口径
+// （运维熟悉 + fastCheck 变化检测稳定）。
+func diagnoseDurationSLIs(s *MetricSnapshot, th DiagnosisThresholds, worst Diagnosis, details []string) (Diagnosis, []string) {
 	type cand struct {
 		name string
 		agg  *DurationAgg
@@ -244,65 +353,7 @@ func DiagnoseWithThresholds(s *MetricSnapshot, th DiagnosisThresholds) Diagnosis
 			}
 		}
 	}
-
-	// Counter 类错误诊断：etcd_token_refresh / nacos_config_callback 等
-	// 静默故障指标是 Counter（非 Histogram），上面的 Durations 循环看不到。
-	// 这些是 Phase 1 特意加的"失败静默"指标——只展示不告警违背初衷。
-	// 口径：窗口内出现 result=error 样本即 warn（此类操作低频，偶发错误就值得关注）。
-	counterNames := make([]string, 0, len(s.Counters))
-	for name := range s.Counters {
-		counterNames = append(counterNames, name)
-	}
-	sort.Strings(counterNames)
-	// 【跳过已有 Histogram SLI 覆盖的 Counter】http_request_count_total /
-	// grpc_server_handling_count_total 的 result=error 与对应 Duration Histogram
-	// 是同一批请求——错误率已由 SLI 诊断覆盖并判级（更精确，有阈值）。
-	// Counter 再报一次"累计异常N次"属重复告警，会让值班人误以为两类问题
-	// （实测 HTTP 错误率100%同时弹出2项异常）。Counter 诊断专注静默故障指标。
-	sliCoveredCounters := map[string]bool{
-		"http_request_count":         true,
-		"grpc_server_handling_count": true,
-	}
-	for _, name := range counterNames {
-		if sliCoveredCounters[metricBase(name)] {
-			continue // 错误率已由 Duration SLI 诊断覆盖，避免重复告警
-		}
-		cm := s.Counters[name]
-		var total, errs float64
-		for key, v := range cm {
-			total += v
-			// 精确匹配 result=error（避免 result=error_timeout 等误判）
-			if isErrorLabels(key) {
-				errs += v
-			}
-		}
-		if errs == 0 {
-			continue
-		}
-		base := metricBase(name)
-		var desc string
-		if total <= errs {
-			// 只有 error 样本（如 panic_recovered_total / request_timeout_total，
-			// 埋点只记 error 不记 ok）→ 没有失败率分母，显示 100% 会误导。
-			// 改显示累计异常次数，语义准确。
-			desc = fmt.Sprintf("%s 累计异常 %.0f 次", componentLabel(base), errs)
-		} else {
-			failRate := errs / total * 100
-			desc = fmt.Sprintf("%s 失败 %.0f/%.0f 次（%.1f%%）", componentLabel(base), errs, total, failRate)
-		}
-		d := Diagnosis{
-			Level: DiagnosisWarn,
-			Code:  fmt.Sprintf("%s:counter-error", base),
-			Desc:  desc,
-		}
-		worst = worse(worst, d)
-		details = append(details, d.Desc)
-	}
-
-	worst, details = diagnoseGauges(s, th, worst, details)
-
-	worst.Details = details
-	return worst
+	return worst, details
 }
 
 // diagnoseGauges Gauge 类阈值诊断（从主诊断函数拆出，控制复杂度）。
@@ -346,16 +397,19 @@ func diagnoseGauges(s *MetricSnapshot, th DiagnosisThresholds, worst Diagnosis, 
 				continue
 			}
 			label := base
+			unit := ""
 			if specOK {
 				label = spec.label
+				unit = spec.unit
 			}
 			d := Diagnosis{
 				Level: rule.warnLevel,
 				// Code 不含当前值——只表示"哪类异常"，保证 fastCheck 变化检测稳定
 				Code: fmt.Sprintf("%s:gauge-%s", base, rule.kind),
-				// Desc 用中文描述 + 阈值：运维看到告警要知道"超了什么、阈值多少"
+				// Desc 用中文描述 + 阈值：运维看到告警要知道"超了什么、阈值多少"。
+				// bytes 类按字节单位展示，与报告指标行同口径。
 				Desc: fmt.Sprintf("%s %s（当前 %s，阈值 %s%s）", label,
-					gaugeRuleDesc(rule), formatGaugeValue(value), formatGaugeThreshold(rule),
+					gaugeRuleDesc(rule), formatGaugeValue(value, unit), formatGaugeThreshold(rule, unit),
 					formatGaugeKeySuffix(key)),
 			}
 			worst = worse(worst, d)
@@ -366,7 +420,13 @@ func diagnoseGauges(s *MetricSnapshot, th DiagnosisThresholds, worst Diagnosis, 
 }
 
 // formatGaugeValue Gauge 当前值格式化：整数不带小数（1683 而非 1683.0）。
-func formatGaugeValue(v float64) string {
+// unit="bytes" 时按字节单位换算，与渲染层指标行（gaugeThresholdText /
+// renderGaugeLine）同口径——否则同一份报告里指标行显示"1.0GB"而告警正文
+// 显示"1073741824"，值班人无法对照（渲染层注释明写此坑）。
+func formatGaugeValue(v float64, unit string) string {
+	if unit == unitBytes {
+		return FormatBytes(v)
+	}
 	if v == float64(int64(v)) {
 		return fmt.Sprintf("%.0f", v)
 	}
@@ -393,10 +453,10 @@ func gaugeRuleDesc(rule *gaugeRule) string {
 }
 
 // formatGaugeThreshold 输出阈值文案（eqZero 无阈值）。
-func formatGaugeThreshold(rule *gaugeRule) string {
+func formatGaugeThreshold(rule *gaugeRule, unit string) string {
 	if rule.kind == gaugeRuleAbove {
 		// 与当前值口径一致（formatGaugeValue 整数不带小数），运维看着统一。
-		return formatGaugeValue(rule.threshold)
+		return formatGaugeValue(rule.threshold, unit)
 	}
 	return "0"
 }
@@ -452,7 +512,7 @@ func RenderDiagnosis(d Diagnosis) string {
 // renderStatusLine 系统状态总结行（大厂标准：一眼看懂系统状况）。
 // 健康态：✅ + 关键指标（QPS/可用性/P99）；异常态：🔴 + 等级 + 主异常 + 原因分析。
 // 原因分析取 Diagnosis.Evidence（支撑信号，如 "502=180,副本摘除=2"）说明异常根因。
-func renderStatusLine(s *MetricSnapshot, sec float64, d Diagnosis) string {
+func renderStatusLine(s *MetricSnapshot, sec float64, d Diagnosis, th DiagnosisThresholds) string {
 	// KPI 口径 = 系统【入口流量】（HTTP服务端 + gRPC服务端），
 	// 不含 Redis/定时任务/出站调用——否则"系统 QPS 0.5/P99 246ms"实际是
 	// Redis+定时任务混算，值班人误以为是网关入口性能（曾实测误导）。
@@ -461,8 +521,12 @@ func renderStatusLine(s *MetricSnapshot, sec float64, d Diagnosis) string {
 	// 样本不足时 KPI 不可信：如 9 个样本全错 → 可用性 0.00%，
 	// 但 MinSamples=10 不诊断（正确），状态行却显示"✅ 正常 · 可用性0.00%"
 	// 会让值班人误判系统全挂（实测 S1 边界场景）。必须显式标注样本不足。
-	if entrySamples := countEntrySamples(s); entrySamples > 0 && entrySamples < DefaultDiagnosisThresholds().MinSamples {
-		kpi += fmt.Sprintf("（样本%d<%d，KPI仅供参考）", entrySamples, DefaultDiagnosisThresholds().MinSamples)
+	// 【用配置阈值而非默认值】诊断门槛是 th.MinSamples（业务可覆盖），
+	// 拿 DefaultDiagnosisThresholds() 比较会在 minSamples≠10 时标注错位
+	// （如配置 100、实际 50 样本：诊断不判，状态行却漏标"样本不足"）。
+	minSamples := th.normalize().MinSamples
+	if entrySamples := countEntrySamples(s); entrySamples > 0 && entrySamples < minSamples {
+		kpi += fmt.Sprintf("（样本%d<%d，KPI仅供参考）", entrySamples, minSamples)
 	}
 
 	// 【关键】状态行必须自洽：异常态时入口 KPI 可能全绿（如 Redis P99 超阈值
@@ -508,15 +572,13 @@ func levelIcon(level DiagnosisLevel) string {
 }
 
 // countEntrySamples 统计入口样本总数（HTTP服务端 + gRPC服务端）。
-// 与 renderEntryKPI 口径一致，用于判断 KPI 是否可信（样本不足不参与诊断）。
+// 复用 entrySnapshot 的入口白名单，不自带第二份实现——注释曾声称"与
+// renderEntryKPI 口径一致"，但两份白名单各自演化就会漂移（新增入口指标时
+// 漏改一处，状态行"样本不足"标注的分母与 KPI 不同源）。
 func countEntrySamples(s *MetricSnapshot) uint64 {
 	var total uint64
-	for name, agg := range s.Durations {
-		if agg == nil {
-			continue
-		}
-		base := metricBase(name)
-		if base == "http_request" || base == "grpc_server_handling" {
+	for _, agg := range entrySnapshot(s).Durations {
+		if agg != nil {
 			total += agg.Count
 		}
 	}
@@ -526,17 +588,12 @@ func countEntrySamples(s *MetricSnapshot) uint64 {
 // renderEntryKPI 系统入口 KPI（HTTP服务端 + gRPC服务端耗时指标）。
 // 只聚合入口指标，排除 Redis/定时任务/出站——口径对齐"系统对外服务能力"。
 func renderEntryKPI(s *MetricSnapshot, sec float64) string {
-	entry := NewMetricSnapshot()
+	entry := entrySnapshot(s) // 入口口径与 ComputeEntrySLI 共用，避免两处漂移
 	var totalCount uint64
-	for name, agg := range s.Durations {
+	for _, agg := range entry.Durations {
 		if agg == nil {
 			continue
 		}
-		base := metricBase(name)
-		if base != "http_request" && base != "grpc_server_handling" {
-			continue
-		}
-		entry.Durations[name] = agg
 		totalCount += agg.Count
 	}
 	if totalCount == 0 {
@@ -574,9 +631,9 @@ func renderCauseAnalysis(d Diagnosis) string {
 }
 
 // mergeDiagnosisIntoReport 把状态总结 + 诊断详情插入报告标题后。
-func mergeDiagnosisIntoReport(report string, d Diagnosis, s *MetricSnapshot, sec float64) string {
+func mergeDiagnosisIntoReport(report string, d Diagnosis, s *MetricSnapshot, sec float64, th DiagnosisThresholds) string {
 	// 1) 状态总结行（健康度 + 关键指标 + 异常原因）——值班人一眼看懂
-	summary := renderStatusLine(s, sec, d)
+	summary := renderStatusLine(s, sec, d, th)
 	idx := strings.Index(report, "\n")
 	if idx < 0 {
 		return summary + "\n" + report

@@ -4,6 +4,9 @@ package metrics
 const (
 	labelResult = "result"
 	labelError  = "error"
+	// labelReason 跳过类埋点的 reason label（与 result 分开：
+	// result=ok/error 是"推送结果"，reason=unrouted 是"为何没推"，语义不同）。
+	labelReason = "reason"
 )
 
 // 公共 panic 恢复指标：所有 interceptor / 中间件共享同一个 counter，

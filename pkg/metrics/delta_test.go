@@ -226,3 +226,41 @@ func TestDurationAgg_ErrorCount_NonOK(t *testing.T) {
 		t.Errorf("全 ok 应 0 失败, got %d", got)
 	}
 }
+
+// TestWindowDelta_NilAggNoPanic 守护框架输入契约：MetricSnapshot 的 map value
+// 允许为 nil（同包 ComputeSLI / ComputeRED / Clone / entrySnapshot 都有 nil 防护，
+// 注释明确写"map value 可为 nil，直接访问字段会 panic"）。WindowDeltaMetric 是
+// 两条报告链每轮必经入口，一旦 panic 会被 safeRun 吞掉 → 报告静默停发，
+// 比崩溃更难排查。修复前 Durations / DurationsByLabel / Summaries 三处均 panic。
+func TestWindowDelta_NilAggNoPanic(t *testing.T) {
+	prev := NewMetricSnapshot()
+	prev.Durations["http_request_duration_seconds"] = &DurationAgg{Count: 10, Result: map[string]uint64{"ok": 10}}
+	prev.DurationsByLabel["http_request_duration_seconds"] = map[string]*DurationAgg{
+		"entry=api": {Count: 10, Result: map[string]uint64{"ok": 10}},
+	}
+	prev.Summaries["http_request_size_bytes"] = &DurationAgg{Count: 10, Result: map[string]uint64{"ok": 10}}
+
+	cur := NewMetricSnapshot()
+	cur.Durations["http_request_duration_seconds"] = nil
+	cur.DurationsByLabel["http_request_duration_seconds"] = map[string]*DurationAgg{"entry=api": nil}
+	cur.Summaries["http_request_size_bytes"] = nil
+
+	d := WindowDeltaMetric(prev, cur)
+	if d == nil {
+		t.Fatal("差分结果不应为 nil")
+	}
+	// nil 聚合视为"本窗口该指标无数据"，不得把 prev 的累计值当窗口增量
+	if got := d.Durations["http_request_duration_seconds"]; got == nil || got.Count != 0 {
+		t.Errorf("nil Duration 应产出零增量, got %+v", got)
+	}
+	if got := d.DurationsByLabel["http_request_duration_seconds"]["entry=api"]; got == nil || got.Count != 0 {
+		t.Errorf("nil ByLabel 应产出零增量, got %+v", got)
+	}
+	if got := d.Summaries["http_request_size_bytes"]; got == nil || got.Count != 0 {
+		t.Errorf("nil Summary 应产出零增量, got %+v", got)
+	}
+	// prev=nil 时走 Clone 分支，nil 值同样不得 panic
+	if d2 := WindowDeltaMetric(nil, cur); d2 == nil {
+		t.Error("prev=nil 分支不应返回 nil")
+	}
+}

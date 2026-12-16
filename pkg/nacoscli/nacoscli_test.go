@@ -3,6 +3,7 @@ package nacoscli
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -28,6 +29,8 @@ func cancelledCtx() context.Context {
 // ---------------------------------------------------------------------------
 
 type mockConfigClient struct {
+	mu sync.Mutex // 保护下面所有 "Called/last*" 字段：SDK 回调可能在独立 goroutine 中执行
+
 	getConfigFn              func(param vo.ConfigParam) (string, error)
 	listenConfigFn           func(params vo.ConfigParam) error
 	listenConfigCalled       bool
@@ -36,6 +39,27 @@ type mockConfigClient struct {
 	cancelListenConfigCalled bool
 	lastCancelParam          vo.ConfigParam
 	closeCalled              bool
+}
+
+// listenCallSnapshot 安全读取 ListenConfig 的调用记录（供测试断言使用）。
+func (m *mockConfigClient) listenCallSnapshot() (bool, vo.ConfigParam) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.listenConfigCalled, m.lastListenParam
+}
+
+// cancelCallSnapshot 安全读取 CancelListenConfig 的调用记录（供测试断言使用）。
+func (m *mockConfigClient) cancelCallSnapshot() (bool, vo.ConfigParam) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cancelListenConfigCalled, m.lastCancelParam
+}
+
+// isCloseCalled 安全读取 CloseClient 是否被调用（供测试断言使用）。
+func (m *mockConfigClient) isCloseCalled() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.closeCalled
 }
 
 func (m *mockConfigClient) GetConfig(param vo.ConfigParam) (string, error) {
@@ -54,19 +78,25 @@ func (m *mockConfigClient) DeleteConfig(_ vo.ConfigParam) (bool, error) {
 }
 
 func (m *mockConfigClient) ListenConfig(params vo.ConfigParam) error {
+	m.mu.Lock()
 	m.listenConfigCalled = true
 	m.lastListenParam = params
-	if m.listenConfigFn != nil {
-		return m.listenConfigFn(params)
+	fn := m.listenConfigFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(params)
 	}
 	return nil
 }
 
 func (m *mockConfigClient) CancelListenConfig(params vo.ConfigParam) error {
+	m.mu.Lock()
 	m.cancelListenConfigCalled = true
 	m.lastCancelParam = params
-	if m.cancelListenConfigFn != nil {
-		return m.cancelListenConfigFn(params)
+	fn := m.cancelListenConfigFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(params)
 	}
 	return nil
 }
@@ -76,7 +106,9 @@ func (m *mockConfigClient) SearchConfig(_ vo.SearchConfigParam) (*model.ConfigPa
 }
 
 func (m *mockConfigClient) CloseClient() {
+	m.mu.Lock()
 	m.closeCalled = true
+	m.mu.Unlock()
 }
 
 // ---------------------------------------------------------------------------
@@ -296,7 +328,7 @@ func TestClientCloseNormal(t *testing.T) {
 	mock := &mockConfigClient{}
 	client := &Client{configClient: mock}
 	client.Close()
-	assert.True(t, mock.closeCalled, "应调用 CloseClient")
+	assert.True(t, mock.isCloseCalled(), "应调用 CloseClient")
 }
 
 // TestClientCloseNilConfigClient 验证 Client.Close 对 nil configClient 不 panic。

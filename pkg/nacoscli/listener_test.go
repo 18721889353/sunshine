@@ -64,7 +64,7 @@ func TestListenClientCloseNormal(t *testing.T) {
 	mock := &mockConfigClient{}
 	listener := &ListenClient{configClient: mock}
 	listener.Close()
-	assert.True(t, mock.closeCalled, "应调用 CloseClient")
+	assert.True(t, mock.isCloseCalled(), "应调用 CloseClient")
 }
 
 // ---------------------------------------------------------------------------
@@ -90,10 +90,11 @@ func TestListenClientStartCtxCancel(t *testing.T) {
 
 	// 等待 Start 注册完成并阻塞
 	time.Sleep(100 * time.Millisecond)
-	assert.True(t, mock.listenConfigCalled, "应调用 ListenConfig")
-	assert.Equal(t, "g", mock.lastListenParam.Group)
-	assert.Equal(t, "d", mock.lastListenParam.DataId)
-	assert.NotNil(t, mock.lastListenParam.OnChange, "OnChange 回调应被设置")
+	called, listenParam := mock.listenCallSnapshot()
+	assert.True(t, called, "应调用 ListenConfig")
+	assert.Equal(t, "g", listenParam.Group)
+	assert.Equal(t, "d", listenParam.DataId)
+	assert.NotNil(t, listenParam.OnChange, "OnChange 回调应被设置")
 
 	// 取消 ctx，Start 应返回 nil
 	cancel()
@@ -123,16 +124,18 @@ func TestListenClientStartListenConfigError(t *testing.T) {
 	err := listener.Start(context.Background())
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "SDK 内部错误")
-	assert.True(t, mock.listenConfigCalled, "应调用 ListenConfig")
+	called, _ := mock.listenCallSnapshot()
+	assert.True(t, called, "应调用 ListenConfig")
 }
 
 // TestListenClientStartSuccessThenCtxCancel 验证 Start 在 ListenConfig 成功后阻塞，
 // ctx 取消后返回 nil，且 OnChange 回调绑定正确。
 func TestListenClientStartSuccessThenCtxCancel(t *testing.T) {
-	var capturedOnChange vo.Listener
+	// 用 channel 传递回调，避免 goroutine 写 / 主 goroutine 读的 data race
+	onChangeCh := make(chan vo.Listener, 1)
 	mock := &mockConfigClient{
 		listenConfigFn: func(p vo.ConfigParam) error {
-			capturedOnChange = p.OnChange
+			onChangeCh <- p.OnChange
 			return nil
 		},
 	}
@@ -150,9 +153,13 @@ func TestListenClientStartSuccessThenCtxCancel(t *testing.T) {
 		done <- listener.Start(ctx)
 	}()
 
-	// 等待注册
-	time.Sleep(50 * time.Millisecond)
-	require.NotNil(t, capturedOnChange, "OnChange 应被绑定")
+	// 等待注册（通过 channel 同步，无需 sleep，也不会 data race）
+	select {
+	case capturedOnChange := <-onChangeCh:
+		require.NotNil(t, capturedOnChange, "OnChange 应被绑定")
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待 OnChange 绑定超时")
+	}
 
 	// 取消
 	cancel()
@@ -180,9 +187,10 @@ func TestListenClientStopCallsCancelListenConfig(t *testing.T) {
 
 	err := listener.Stop()
 	assert.NoError(t, err)
-	assert.True(t, mock.cancelListenConfigCalled, "应调用 CancelListenConfig")
-	assert.Equal(t, "myDataID", mock.lastCancelParam.DataId)
-	assert.Equal(t, "myGroup", mock.lastCancelParam.Group)
+	called, cancelParam := mock.cancelCallSnapshot()
+	assert.True(t, called, "应调用 CancelListenConfig")
+	assert.Equal(t, "myDataID", cancelParam.DataId)
+	assert.Equal(t, "myGroup", cancelParam.Group)
 }
 
 // TestListenClientStopError 验证 Stop 传播 CancelListenConfig 的错误。

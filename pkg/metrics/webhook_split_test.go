@@ -65,6 +65,14 @@ func TestSplitReport(t *testing.T) {
 			t.Errorf("极长单行第%d条异常: len=%d", i+1, len(p))
 		}
 	}
+
+	// 【内容完整性】旧实现切出第一段就 line="" 丢掉整行剩余——
+	// 用纯 ASCII 单行验证切分后所有字符都在（中文会被切在词中间，计数不可靠）。
+	asciiHuge := strings.Repeat("A", 3000)
+	ap := splitReport("📊 报告\n"+asciiHuge, 1800)
+	if got := strings.Count(strings.Join(ap, ""), "A"); got != 3000 {
+		t.Errorf("极长单行内容丢失: got %d want 3000", got)
+	}
 }
 
 // TestSplitReport_NoSecondTruncation 回归：报告总长略超1800时，
@@ -99,5 +107,32 @@ func TestSplitReport_NoSecondTruncation(t *testing.T) {
 	joined := strings.Join(parts, "\n")
 	if !strings.Contains(joined, "500=1") {
 		t.Error("末尾状态分布丢失（二次截断）")
+	}
+}
+
+// TestSplitOversized 守护 splitReport 的二次兜底切分：标识加完后仍超限时，
+// 按行边界再切且内容不丢。该函数此前覆盖率 0%。
+func TestSplitOversized(t *testing.T) {
+	const max = 500
+	var b strings.Builder
+	for i := 0; i < 30; i++ {
+		b.WriteString(fmt.Sprintf("第%02d行:%s\n", i, strings.Repeat("数据", 40)))
+	}
+	text := strings.TrimRight(b.String(), "\n")
+
+	got := splitOversized(text, max)
+	if len(got) < 2 {
+		t.Fatalf("超长文本应切成多条, got %d", len(got))
+	}
+	for i, p := range got {
+		if len(p) > max {
+			t.Errorf("第%d条超限: %d > %d", i+1, len(p), max)
+		}
+	}
+	joined := strings.Join(got, "\n")
+	for i := 0; i < 30; i++ {
+		if !strings.Contains(joined, fmt.Sprintf("第%02d行:", i)) {
+			t.Errorf("丢失第%02d行", i)
+		}
 	}
 }

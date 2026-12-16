@@ -91,7 +91,7 @@ var componentSpecs = map[string]componentSpec{
 	"gows_remote_uids":                 {label: "远端UID", group: groupHTTP, kind: kindGauge},
 	// 运行时（gauge，不差分）
 	"go_goroutines":                        {label: "goroutine", group: groupRuntime, kind: kindGauge},
-	"go_memstats_alloc_bytes":              {label: "堆内存", group: groupRuntime, kind: kindGauge, unit: "bytes"},
+	"go_memstats_alloc_bytes":              {label: "堆内存", group: groupRuntime, kind: kindGauge, unit: unitBytes},
 	"logger_router_active_loggers":         {label: "活跃logger", group: groupRuntime, kind: kindGauge},
 	"uptime":                               {label: "运行时长", group: groupRuntime, kind: kindCounter, unit: "分钟"},
 	"metrics_reporter_last_push_timestamp": {label: "上次推送时间", group: groupRuntime, kind: kindGauge, unit: "datetime"},
@@ -109,6 +109,8 @@ const (
 	kindCounter  = "counter"
 	kindCache    = "cache"
 	kindGauge    = "gauge"
+	// unitBytes 字节计量单位（诊断与渲染同口径，勿散落字符串字面量）。
+	unitBytes = "bytes"
 )
 
 // groupOrder 报告分组顺序。
@@ -346,10 +348,10 @@ func gaugeThresholdText(base string, spec componentSpec, th DiagnosisThresholds)
 		if v, ok := th.GaugeAbove[base]; ok && v > 0 {
 			// 阈值单位与指标值一致：bytes 指标显示"阈值 1.0GB"而非"阈值 1073741824"
 			// （同报告单位打架会让值班人算半天，实测堆内存踩坑）。
-			if spec.unit == "bytes" {
+			if spec.unit == unitBytes {
 				return fmt.Sprintf("阈值 %s", FormatBytes(v))
 			}
-			return fmt.Sprintf("阈值 %s", formatGaugeValue(v))
+			return fmt.Sprintf("阈值 %s", formatGaugeValue(v, spec.unit))
 		}
 	}
 	if spec.gaugeRule != nil {
@@ -740,7 +742,7 @@ func renderGaugeLine(label string, gm map[string]float64, unit string) string {
 	if len(gm) == 1 {
 		for _, v := range gm {
 			switch unit {
-			case "bytes":
+			case unitBytes:
 				return fmt.Sprintf("  %s: %s", label, FormatBytes(v))
 			case "datetime":
 				// Unix 秒时间戳 → 年月日时分秒毫秒（本地时区）
@@ -748,7 +750,7 @@ func renderGaugeLine(label string, gm map[string]float64, unit string) string {
 			default:
 				// 与诊断异常原因口径一致（formatGaugeValue）——
 				// 否则 120.5 在指标行显示120、异常原因显示120.50，同报告数值打架。
-				return fmt.Sprintf("  %s: %s", label, formatGaugeValue(v))
+				return fmt.Sprintf("  %s: %s", label, formatGaugeValue(v, unit))
 			}
 		}
 	}
@@ -768,7 +770,7 @@ func renderGaugeLine(label string, gm map[string]float64, unit string) string {
 			parts = append(parts, fmt.Sprintf("…共%d个", len(keys)))
 			break
 		}
-		parts = append(parts, fmt.Sprintf("%s=%s", compactLabelKey(k), formatGaugeValue(gm[k])))
+		parts = append(parts, fmt.Sprintf("%s=%s", compactLabelKey(k), formatGaugeValue(gm[k], unit)))
 	}
 	return fmt.Sprintf("  %s: %s", label, strings.Join(parts, ", "))
 }

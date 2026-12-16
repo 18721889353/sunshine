@@ -33,7 +33,7 @@ func TestRenderReport_HealthSummary(t *testing.T) {
 	s.Gauges["go_goroutines"] = map[string]float64{"": 1680}
 	report := RenderReport(s, 59*time.Second, "test", DiagnosisThresholds{})
 
-	ok := mergeDiagnosisIntoReport(report, Diagnosis{Level: DiagnosisOK}, s, 59)
+	ok := mergeDiagnosisIntoReport(report, Diagnosis{Level: DiagnosisOK}, s, 59, DiagnosisThresholds{})
 	if !strings.Contains(ok, "✅ 正常") {
 		t.Errorf("OK 也应有健康摘要, got:/n%s", ok)
 	}
@@ -42,7 +42,7 @@ func TestRenderReport_HealthSummary(t *testing.T) {
 		Level:   DiagnosisCritical,
 		Desc:    "Redis 错误率 30%",
 		Details: []string{"Redis 错误率 30%"}, // 单项 → 不重复展开
-	}, s, 59)
+	}, s, 59, DiagnosisThresholds{})
 	if !strings.Contains(crit, "🔴") || !strings.Contains(crit, "Redis 错误率 30%") {
 		t.Errorf("严重摘要应含等级与描述, got:/n%s", crit)
 	}
@@ -98,7 +98,7 @@ func TestRenderStatusLine_SelfConsistent(t *testing.T) {
 		GaugeAbove: map[string]float64{"go_goroutines": 100}}
 	d := DiagnoseWithThresholds(s, th)
 
-	line := renderStatusLine(s, 30, d)
+	line := renderStatusLine(s, 30, d, th)
 	if !strings.Contains(line, "项异常") {
 		t.Errorf("多项异常状态行应标注异常数, got %q", line)
 	}
@@ -107,7 +107,7 @@ func TestRenderStatusLine_SelfConsistent(t *testing.T) {
 	}
 	// 单项异常：状态行不重复完整描述（下方异常原因区已展示）
 	d1 := Diagnosis{Level: DiagnosisWarn, Desc: "Redis 错误率 30%", Details: []string{"Redis 错误率 30%"}}
-	line1 := renderStatusLine(s, 30, d1)
+	line1 := renderStatusLine(s, 30, d1, th)
 	if strings.Count(line1, "Redis 错误率 30%") != 0 {
 		t.Errorf("单项异常状态行不应重复描述, got %q", line1)
 	}
@@ -122,7 +122,7 @@ func TestRenderStatusLine_UTF8Headline(t *testing.T) {
 	d := Diagnosis{Level: DiagnosisCritical, Desc: longDesc, Details: []string{
 		longDesc, "Redis 错误率 25%（阈值 20%）", "goroutine 超过阈值",
 	}}
-	line := renderStatusLine(s, 30, d)
+	line := renderStatusLine(s, 30, d, DiagnosisThresholds{})
 	// 有效 UTF-8：不应有替换字符 U+FFFD
 	if strings.ContainsRune(line, '\uFFFD') {
 		t.Errorf("状态行含 UTF-8 损坏字符: %q", line)
@@ -143,16 +143,24 @@ func TestRenderStatusLine_FewSamplesLabeled(t *testing.T) {
 	s.Durations["http_request_duration_seconds"] = &DurationAgg{
 		Count: 9, SumSec: 1, Result: map[string]uint64{"error": 9},
 		Bounds: []float64{0.01, 0.1, 1, 1e300}, Counts: []uint64{1, 5, 9, 9}}
-	line := renderStatusLine(s, 30, Diagnosis{Level: DiagnosisOK})
+	line := renderStatusLine(s, 30, Diagnosis{Level: DiagnosisOK}, DiagnosisThresholds{})
 	if !strings.Contains(line, "样本9<10") {
 		t.Errorf("样本不足应标注, got %q", line)
 	}
 	// 样本充足时不标注
 	s.Durations["http_request_duration_seconds"].Count = 100
 	s.Durations["http_request_duration_seconds"].Result = map[string]uint64{"ok": 100}
-	line2 := renderStatusLine(s, 30, Diagnosis{Level: DiagnosisOK})
+	line2 := renderStatusLine(s, 30, Diagnosis{Level: DiagnosisOK}, DiagnosisThresholds{})
 	if strings.Contains(line2, "样本") {
 		t.Errorf("样本充足不应标注, got %q", line2)
+	}
+	// 【标注阈值必须跟随配置】minSamples 被业务覆盖为 100 时，50 样本也该标"样本不足"；
+	// 若仍拿默认 10 比较，状态行会漏标注，值班人把 50 样本的 KPI 当可信值。
+	s.Durations["http_request_duration_seconds"].Count = 50
+	s.Durations["http_request_duration_seconds"].Result = map[string]uint64{"error": 50}
+	line3 := renderStatusLine(s, 30, Diagnosis{Level: DiagnosisOK}, DiagnosisThresholds{MinSamples: 100})
+	if !strings.Contains(line3, "样本50<100") {
+		t.Errorf("标注应跟随配置的 minSamples, got %q", line3)
 	}
 }
 
@@ -164,7 +172,7 @@ func TestGaugeFormatConsistency(t *testing.T) {
 	th := DiagnosisThresholds{GaugeAbove: map[string]float64{"db_pool_in_use_connections": 100}}
 	rep := RenderReport(s, 30*time.Second, "test", th, "database")
 	d := DiagnoseWithThresholds(s, th)
-	text := mergeDiagnosisIntoReport(rep, d, s, 30)
+	text := mergeDiagnosisIntoReport(rep, d, s, 30, th)
 
 	// 指标行与异常原因都应显示 120.50
 	if strings.Count(text, "120.50") < 2 {
@@ -309,5 +317,36 @@ func TestDiagnoseNoDuplicateHTTPError(t *testing.T) {
 	}
 	if !found {
 		t.Error("静默故障Counter诊断不应被跳过")
+	}
+}
+
+// TestCountEntrySamples_SharedEntryScope 守护入口口径单一来源：
+// countEntrySamples 曾自带一份 "http_request || grpc_server_handling" 白名单，
+// 与 entrySnapshot 的同名白名单重复实现——注释声称"口径一致"，实际两份代码
+// 各自演化就会漂移（新增入口指标时漏改一处，状态行的"样本不足"标注与
+// KPI 分母不同源）。本测试锁定 countEntrySamples 必须走 entrySnapshot。
+func TestCountEntrySamples_SharedEntryScope(t *testing.T) {
+	s := NewMetricSnapshot()
+	s.Durations["http_request_duration_seconds"] = &DurationAgg{Count: 7}
+	s.Durations["grpc_server_handling_seconds"] = &DurationAgg{Count: 5}
+	s.Durations["redis_command_duration_seconds"] = &DurationAgg{Count: 100} // 非入口，必须排除
+
+	if got := countEntrySamples(s); got != 12 {
+		t.Errorf("入口样本应为 12（7+5，排除 redis 100）, got %d", got)
+	}
+	// 与 entrySnapshot 同源：两者覆盖的指标集合必须完全一致
+	entry := entrySnapshot(s)
+	var want uint64
+	for _, agg := range entry.Durations {
+		if agg != nil {
+			want += agg.Count
+		}
+	}
+	if got := countEntrySamples(s); got != want {
+		t.Errorf("countEntrySamples(%d) 必须等于 entrySnapshot 口径(%d)", got, want)
+	}
+	// nil 快照不得 panic（entrySnapshot 已 nil-safe，调用方须同源）
+	if got := countEntrySamples(nil); got != 0 {
+		t.Errorf("nil 快照应返回 0, got %d", got)
 	}
 }

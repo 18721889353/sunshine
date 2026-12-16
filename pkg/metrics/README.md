@@ -162,7 +162,7 @@ pkgmetrics.StartReporter(60,
 | 周期报告 | 配置值（默认 60s） | 完整报告，含运行时指标 |
 | 快速巡检 | 5s | 诊断结论**变化**且进入异常时即时补推（防抖 30s），异常秒级发现 |
 
-关键不变量：`prev`/`lastCode`/`lastPushAt` **只在推送成功后推进**——失败保留现场，下个巡检点按同一窗口重试，否则一次推送失败会吞掉异常告警。
+关键不变量：`prev`/`prevPeriodic`/`lastCode`/`lastFastAt`/`lastPeriodicAt` **只在推送成功后推进**（例外：fastCheck 结论未变、恢复、被指纹收敛抑制时会按**样本数**推进快照基准——累积约 `MinSamples` 个样本才重置，既让低流量接口能累积到样本门槛，又避免差分跨几小时被历史正常流量稀释；详见「双节奏快照隔离」）。推送失败、防抖中、失败退避中保留现场，下个巡检点按同一窗口重试，否则一次推送失败会吞掉异常告警。
 
 **采集源分离**：周期报告读 **Default**（含 `go_goroutines`/`go_memstats` 运行时，60s 一次 STW 可接受）；5s 快巡读 **Fast**（只含自定义指标，避免 `ReadMemStats` 触发 STW）。
 
@@ -295,7 +295,8 @@ if err != nil {
 | `redis_pool_wait_count_total` / `redis_pool_wait_duration_seconds_total` / `redis_pool_timeouts_total` | Counter | pool, result：Redis 等待/超时（连接池耗尽预警） |
 | `gogroutine_pool_running` / `gogroutine_pool_capacity` / `gogroutine_pool_waiting` | Gauge | name：协程池水位（waiting>0 = 池饱和信号） |
 | `go_*` | — | GoCollector，仅进 Default（见 §7） |
-| `metrics_reporter_push_total` | Counter | 报告器自监控（见 §8） |
+| `metrics_reporter_push_total` | Counter | 报告器自监控，**纯 URL 粒度**（result=ok/error/partial，见 §8） |
+| `metrics_reporter_push_skipped_total` | Counter | 报告器自监控，**按次**（reason=unrouted，无路由跳过） |
 | `metrics_reporter_last_push_timestamp_seconds` | Gauge | 报告器自监控 |
 
 ---
@@ -324,10 +325,11 @@ diag := pkgmetrics.DiagnoseWithThresholds(snapshot, th)  // 配置 DTO（warn/cr
   而 webhook 路由需要分级。
 - `DiagnosisThresholds.ToSLO()` 提供 DTO→SLO 转换（errRate 5% → Availability 0.95），
   供业务方调用 `EvaluateSLO` 时复用，无需自己写映射。
-- **BurnRate 不参与框架告警**：单窗口快照下 BurnRate = 错误率/允许错误率，
-  只是错误率的线性变换，无独立信息量。真正的价值在**多窗口（1h/5m）燃烧率**，
-  需快照历史支撑——框架引入后再接入诊断引擎。业务方可用 `SLOResult.BurnRate`
-  按自身 SLO 目标自行判定。
+- **单窗口 BurnRate 不参与告警**：单窗口快照下 BurnRate = 错误率/允许错误率，
+  只是错误率的线性变换，无独立信息量；`EvaluateSLO` 输出的 `SLOResult.BurnRate`
+  供业务方按自身 SLO 目标自行判定。**框架告警用的是多窗口 BurnRate**
+  （`BurnRateTracker`，5m + 1h 联合判定，见 §告警治理与 `WithBurnRateAlerting`），
+  两者不是同一实现，不要因为单窗口线性变换就以为框架仍不支持 BurnRate 告警。
 
 ### 默认 SLO 基线（`DiagnosisThresholds.ToSLO()` 的等价表达）
 
@@ -359,7 +361,47 @@ Gauge 不差分（是当前值），错误率/P99 口径不适用——按 `abov
 
 `etcd_token_refresh` / `nacos_config_callback` 等低频静默故障指标是 Counter，不走 P99：
 
-> **窗口内出现失败样本即 warn** —— 此类操作低频，偶发错误就值得关注。
+> **速率判定按链路显式授权**：诊断输入有两条独立元数据——`WindowSec`（窗口秒数）与 `RateEligible`（是否被授权按速率降噪）。链路身份**不由窗口时长猜测**：
+> - `RateEligible=false`（秒级快巡链 / 首推全量累计 / 直接调用 `Diagnose`）：**任何窗口都不做速率抑制，出现即告警**。快巡窗口因样本累积超过 30s 也不改变身份——用窗口时长猜链路身份，正是上一版让 12 次/分持续故障被静默的根因。
+> - `RateEligible=true`（周期报告链的真实窗口增量）+ `WindowSec >= counterRateMinWindowSec`（30s）：错误速率 ≥ `counterRateWarn`（次/分钟）才 warn。
+> - `WindowSec < 30s` 即使被授权也不折算：单次错误换算速率会虚高（1 次/5s = 12 次/分）。这是**数据有效性保护**，不是链路开关。
+>
+> 旧版在 5s 快巡把「次/分钟」阈值当「次/5s」绝对次数用（阈值放大约 12 倍），又指望"周期报告长窗兜底、不漏报"，而周期链诊断**只经 `periodic` 路由外发**——按 §8.1 关闭 `periodic` 后两条链同时静默（实测 5s/1 次判 OK、30s/6 次判 Warn）。现在秒级链路只负责不漏报，降噪统一交给 `alertConvergeSec` 指纹收敛 + 30s 防抖；未授权时描述不打印"速率"字样，避免伪装成已降噪。**`counterRateWarn` 配正数与「只留 `alert` 路由」不冲突，无需设 `-1`**。
+>
+> **单一正数阈值**：`counterRateWarn` 不配置（0）用框架基线 **3 次/分**；正数覆盖；负数 / NaN / ±Inf 一律是配置错误，回落基线并留启动 WARN（`+Inf` 会让 `ratePerMin < 阈值` 恒真 → Counter 静默故障永不告警）。没有"关闭速率判定"这个开关——不想降噪由未授权链路（快巡）天然保证，不需要额外配置态。
+>
+> **首推不判速率是技术必需**（不是兼容）：`prev=nil` 时 delta 是全量累计值而非窗口增量，用名义窗口折算会把历史累计错误当成 30 秒内的爆发，速率严重高估 → 误告警。
+
+### 告警治理（收敛 / KPI / 多窗口 BurnRate）
+
+- **指纹收敛（需显式启用）**：`WithAlertConvergeWindow`（yml `alertConvergeSec`，**默认 0 = 不收敛**，每次异常复发都告警；配置正数如 `300` 才启用收敛；负数与 0 等效）——启用后同一 `diag.Code` 恢复后短时间内再次出现不重复推送；窗口过期后异常仍在则正常告警。**critical 不参与收敛**（P0/P1 必须立刻触达），只压 warn 级抖动噪声。收敛期间不更新 `lastCode`（窗口过期后仍要能推），但**照常推进 `prev`/`lastFastAt`**：否则窗口过期后的告警差分会跨整个收敛窗口，错误率被期间正常流量稀释。
+- **治理 KPI**：**仅周期报告**末尾输出 `📈 告警治理：推送 N · 收敛抑制 M（抑制率 X%）· 夜间误报率 Y%`。抑制率 = 被收敛抑制 /（推送 + 抑制）；夜间误报率 = 夜间告警后短时间内（默认 5 分钟，独立于收敛开关）恢复的比例（22:00–08:00）。**收敛抑制按"复发事件"计一次**——收敛分支不更新 `lastCode`，同一复发会被 5s 巡检反复命中，若按巡检轮次累加，5 分钟窗口内会记约 60 次，抑制率虚高到完全失真。计数为进程内累计，重启清零。**刻意不进即时告警正文**——告警正文逼近企微 1800 字节截断线，追加治理统计会把真正的异常明细截掉。
+- **多窗口 BurnRate**：`BurnRateTracker` 按周期差分累积入口 SLI，短窗 5m + 长窗 1h 同时 ≥ `BurnRateCritical`（**默认 14.4x，与 `DiagnosisThresholds` 解耦**——用 `ToSLO()` 推导会得到 `ErrRateCritical/ErrRateWarn = 4x`，等于"错误率到 20% 就确认"，失去多窗口过滤抖动的意义）才确认；报告末尾输出 `🔥 BurnRate：5m ... · 1h ...`。默认只在报告展示，`WithBurnRateAlerting(true)`（yml `burnRateAlerting: true`）才并入告警诊断；并入时**合并而非替换**业务诊断，保留 `Desc/Details` 里的故障定位信息，**Code 为组合指纹**（业务 Code + `burn-rate:multi-window`）——若统一改成固定指纹，BurnRate 持续告警期间业务诊断变化会被 `fastCheck` 的"Code 变化即推"机制吞掉，造成业务故障漏报。**`Availability=1`（零错误容忍）按"任何错误即告警"判定，不静默**——静默会让"配了 100% 可用性"的业务永远收不到告警且无任何提示；`Availability>1`/NaN 才不判定（避免误报）。
+- **告警不允许静默吞掉**：`push` 无匹配路由时，周期报告视为配置选择跳过；**alert 类型返回 error**，让 `fastCheck` 保留 `lastCode/prev` 现场并下轮重试，同时计入 `push_skipped_total{reason="unrouted"}` 埋点（按次，与 `push_total` 的 URL 粒度分开，见 §8）。若返回 nil，`fastCheck` 会把该异常标记为"已推送"，恢复前永不再告警——分级路由 `levels` 一旦漏配某个级别，告警就无声消失。启动时另做 alert 路由的 warn/critical 级别覆盖校验并留 WARN。
+- **部分送达视为已触达**：`PushToWebhookWithMentions` 拆多条时某条失败不中断后续条目，全部失败才返回原 error、部分成功返回 `ErrPartialPush`；`push` 把 `ErrPartialPush` 与"部分目标失败"都视为告警已送达（推进状态、不进退避），只留 WARN 日志。否则上层会保留现场并在下轮重试，把已成功送达的条目**重复推送**一遍（拆多条 + 企微限频 20 条/分钟下极易触发）。自监控上 `ErrPartialPush` 单列 `push_total{result="partial"}`：记成 `ok` 会把降级当完全成功（失败率低估），记成 `error` 又与"全部失败"混淆；`last_push_timestamp_seconds` 仍刷新（确有消息送达，报告器没停摆）。
+- **双节奏快照隔离**：周期报告（`GatherDefault`，含 `go_*`/`process_*`）与 fastCheck（`GatherFast`）各用自己的 `prevPeriodic` / `prev` 和窗口基准（`lastPeriodicAt` / `lastFastAt`）。共用会让周期报告把 default-only 累计指标当窗口增量（报告数字失真）。fastCheck 的快照基准在"结论未变"时按**样本数**推进（累积约 `MinSamples` 个样本才重置）：每轮固定清零会让中低流量接口的错误率诊断永远被样本不足挡住（MinSamples 无法满足，低 QPS 接口永不告警）；从不推进又会让突发错误被历史正常流量稀释。推送失败路径不推进基准，"失败保留现场、下轮重试"语义不变。
+- **采集失败主动告警**：`gatherFast`/`gatherPeriodic` 连续失败 3 次（约 15s）会通过 alert 路由推 `metrics-collector-down` Critical 告警。否则采集链断了根本没有快照可诊断，群里安静会被误读为"业务正常"，实际是监控已经瞎了。**两条链各自独立计数**（读的是不同 Registry，共用会让 5s 一次的 fastCheck 成功把周期链失败次数清零而漏报）；该告警用独立时间戳按**固定 5 分钟**节流，与收敛开关解耦——`alertConvergeSec` 配 0 或负数（不收敛）时若沿用收敛窗口（值为 0）会退化成每 5s 刷一条 Critical。
+- **夜间时区可配置**：`WithNightTimezone`（yml `nightTimezone: "Asia/Shanghai"`）指定夜间误报率的判定时区，空=服务器本地时区。UTC 服务器 + 东八区值班人必须显式配置，否则 22:00–08:00 窗口整体偏移 8 小时，KPI 失去意义。非法时区名留 WARN 并回落本地时区，不打挂服务。
+- **首推不采样 BurnRate**：首推 delta 是全量累计，"近 60s"只是名义窗口；把它当成 60s 样本灌进 `BurnRateTracker` 会污染长窗 1h 内所有样本，且进程运行越久污染越重。只有第二次及以后的真实窗口增量才 `Observe`。
+
+### 配置发布链路（上线必读）
+
+**代码改造不会自动生效，必须同步配置。** 这是"改了但线上没变化"最常见的根因：
+
+| 载体 | 是否入库 | 作用范围 |
+|------|----------|----------|
+| `sunshine/configs/serverNameExample.yml` | 是 | 框架模板，随代码发布 |
+| `fuliApiGo/configs/fuliApiGo.yml` | **否**（`.gitignore:31` 忽略） | **配置源**：本地编辑后复制到 Nacos 发布 |
+| `fuliApiGo/configs/fuliApiGo_cc.yml` | 是 | 只含 Nacos 连接信息，不含业务配置 |
+| Nacos `dataID: fuliApiGo` | 配置中心 | **生产实际配置来源** |
+
+**发布方式**：改 `fuliApiGo/configs/fuliApiGo.yml` → 复制到 Nacos `dataID: fuliApiGo` → 重启服务（`metrics.enabled` 为启动生效，无热更新）。生产容器以 `-enable-cc -c configs/fuliApiGo_cc.yml` 启动（见 `scripts/build/Dockerfile`、`deployments/kubernetes/fuliApiGo-deployment.yml`），运行时只从 Nacos 取配置。因此**阈值 / 收敛窗口 / 夜间时区 / BurnRate 开关 / 告警群拆分**都必须随 yml 一起复制进 Nacos 才会生效；只发版不同步配置，改造等于零效果。
+
+> **框架升级强契约（编译期，不只是运行期）**：`internal/config/metrics_reporter.go` 是随 `sunshine config --server-dir` 分发到业务项目的模板文件，直接引用 `counterRateWarn` / `alertConvergeSec` / `burnRateAlerting` / `nightTimezone` 四个生成字段。业务 yml 若未同步这 4 个键，`make update-config` 生成的 `Metrics` 结构体会缺字段，模板复制过去后**编译直接失败**（不会静默回落默认）。因此升级 sunshine 时，业务侧必须同步 yml 的 metrics 段并重新生成配置结构体再编译。另外 `mentions` 的类型由 yml 内容推断（空数组 → `[]interface{}`、字符串数组 → `[]string`），模板用 `toStringSlice(any)` 兼容两种生成结果，不要改回具体类型，否则某侧重新生成配置后即断构建。
+
+`StartMetricsReporter` 的 `warnIfMetricsConfigStale` 会在启动时检测两类漂移并留 WARN：治理字段全为默认值、周期报告与告警路由指向同一 webhook。看到任一条即说明复制的是旧版配置。检测只 WARN 不阻断——零值是"用框架默认"的合法语义，不能据此判定故障。
+
+> 安全：`fuliApiGo.yml` 含 webhook key 等真实凭据，已被 `.gitignore` 排除、禁止入库；对外只提交占位值。
 
 ### 诊断结论结构
 
@@ -412,8 +454,64 @@ mux.Handle("/metrics", pkgmetrics.Handler())
 
 | 指标 | 监控表达式 | 含义 |
 |------|-----------|------|
-| `metrics_reporter_push_total{result}` | `rate(..._total{result="error"}[5m]) > 0` | 失败率突增 = webhook 故障/被限频 |
+| `metrics_reporter_push_total{result}` | **失败率（按实例）**：`sum by (instance) (rate(metrics_reporter_push_total{result=~"error\|partial"}[5m])) / sum by (instance) (rate(metrics_reporter_push_total[5m])) > 0.1` | 失败/降级突增 = webhook 故障/被限频/拆条部分失败（**纯 URL 粒度**，result=ok/error/partial 三态同单位；分母自动含三态，`unrouted` 不在内）。**多实例必须 `by (instance)`**，见 §8.1 |
+| `metrics_reporter_push_total{result="error"}` | `rate(..._total{result="error"}[5m]) > 0` | 全部失败（每条拆条均未送达）：最严重，单独一条告警，与 partial 区分 |
+| `metrics_reporter_push_total{result="partial"}` | `rate(..._total{result="partial"}[5m]) > 0` | 部分送达（拆条里至少一条失败）：降级信号，比 error 轻但仍需关注 |
+| `metrics_reporter_push_skipped_total{reason}` | `rate(..._skipped_total[5m]) > 0` | 无路由跳过 = 分级路由 `levels`/`types` 漏配（**按次**，与 push_total 口径不同，勿混入失败率分母） |
 | `metrics_reporter_last_push_timestamp_seconds` | `time() - ... > 180` | 报告器停摆（或从未成功推送） |
+
+> **失败率口径说明**：`result` 是 `ok/error/partial` 三态，`error` 与 `partial` 都是「未完全送达」。
+> 分子用 `result=~"error|partial"` **一次聚合**（不要写成两个 `sum` 相加——某实例没有 `partial` 序列时
+> PromQL 向量匹配会得到空结果，整条规则静默失效）；分母 `sum by (instance) (rate(..._total[5m]))`
+> 自动 = ok+error+partial（`unrouted` 在 `push_skipped_total`，不在分母）。只写
+> `rate(...{result="error"}[5m]) > 0` 会漏掉「拆条部分失败」这类降级，失败率被低估。
+>
+> **多实例必须 `by (instance)`**：全局 `sum` 会把「1 台实例持续失败」被 N−1 台正常流量稀释掉 → 漏报。
+> `instance` 标签由 Prometheus scrape target 自动附加，无需框架注入。见 §8.1。
+
+### 8.1 多实例部署约束（框架层边界）
+
+sunshine 是**底层框架**，`StartReporter` 是**进程内单例**：每个 fuliApiGo 进程各起一个 Reporter、各自的双节奏快照、
+收敛指纹、BurnRate 样本与治理 KPI，并且**各自向同一 webhook 推送**。框架不做跨实例协调或选主。
+
+| 约束 | 多实例下的后果 |
+|------|---------------|
+| N 个实例 = N 份周期报告 | 60s 间隔下每分钟 N 条（长报告还会按行/UTF-8 拆成多条），全部进同一个群 |
+| N 个实例 = N 份同一故障告警 | 共享依赖（Redis/DB/Nacos）故障时 N 台同时诊断异常、同时推送近乎相同的告警 |
+| 20 条/分钟是**群机器人全局额度** | 代码里的 `minReportInterval`(10s)、`fastPushDebounce`(30s)、`alertFingerprints` 收敛全是**进程内**限流，跨实例不叠加生效；N × 拆条数很容易打满额度 |
+| 超限后会放大 | 企微限频返回 HTTP 200 + `errcode≠0` → 代码判为失败 → 记 `result="error"`、保留现场下轮重试 → 重试继续挤占额度，真正有价值的告警被挤掉 |
+| 状态不共享 | 收敛指纹、BurnRate 样本、治理 KPI、`lastCode` 均为进程内累计，进程重启即清零；`📈`/`🔥` 行是**单实例视角**，不能当全局汇总读 |
+
+**部署现状**（二进制 nohup 部署，非 K8s）：每台机器独立目录 `~/app/fuliApiGo-binary/`，
+`run.sh` 先 `SIGTERM` 优雅退出（30s 超时才 `SIGKILL`）；所有实例经 `-enable-cc` 从**同一个** Nacos
+`dataID: fuliApiGo` 取配置（单 dataID，做不了按实例差异化下发）；当前没有 Prometheus 采集端配置，
+§8 的表达式要生效需先补 scrape，否则 `metrics_reporter_*` 指标只存在于进程内、不会被查询到。
+
+**报告正文已带实例标识**：标题为 `📊 <appName> 指标报告 · <窗口> · <hostname>`，`instance` 取 `os.Hostname()`
+（物理机/VM 主机名稳定，重启不变，可直接当实例 ID 用）。Prometheus scrape 时还会自动附加
+`instance` target label。
+
+**小规模部署推荐（≤5 台，实测最优）**：关掉 `periodic` 路由、**只保留 `alert`**，各实例直推、不做聚合。
+理由：3~5 台下同一共享依赖故障最多 N 条告警，远低于企微群机器人 20 条/分钟限额；"N 台都报了"
+本身即影响面信号；单机故障各推各的、标题带 hostname 正好定位。**不值得**为省 2 条告警引入 Redis
+去重键或中心聚合服务（新故障面 + 主备 + 降级路径，成本远超收益）。对应取舍：治理 KPI（📈 行）
+随周期报告关闭而不再展示；如需跨实例汇总/长期趋势/服务级 SLO，再按下方方案 4 接平台层。
+
+**可选缓解方案（按落地成本排序，均需业务侧决策，框架不自动启用）**：
+
+1. **配置差异化（当前架构下需先改下发链路）**：只给其中一台（或一小批）实例的 `webhookRoutes` 配真实 URL、
+   其余留空 → `StartReporter` 无路由 no-op 并留 WARN。但 **Nacos 单 dataID 下所有副本共享同一份配置，
+   现在直接做不到**：需先支持按实例下发（分 dataID）或用环境变量 / 启动参数按 hostname 覆盖 webhook 配置。
+   代价是**只有那一台的视角**——其他实例独有的故障会漏，机器增减时需同步维护。
+2. **只保留 `alert` 类型路由、去掉 `periodic`**（小规模部署已采用，见上方推荐）：省掉 N 份周期报告刷屏，
+   但共享依赖故障仍会 N 条告警；N ≤ 5 时这点重复可接受。
+3. **调大 `interval`（如 300s）+ 收敛拆条**：降低总量，属缓解不治本。
+4. **接入平台层（多副本正解，推荐）**：先补 Prometheus 采集，周期报告与治理 KPI 交给长期存储 + Grafana
+   做多副本聚合；告警走 Alertmanager 的 group / inhibit / 去重后再推企微。跨实例去重需要共享状态，
+   **无法用进程内状态干净解决**，这是架构边界不是代码缺陷。
+
+> 配置一致性：sunshine 的 metrics 段只在**启动时**读取（热更新已移除，见 §10），改阈值/路由需重启全部实例；
+> 逐台重启期间新旧行为会短暂混跑（非 K8s 滚动发布）。`staleConfigHints` 会在启动时提示配置中心是否同步了新版 metrics 段。
 
 ---
 
