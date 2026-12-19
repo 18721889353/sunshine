@@ -29,6 +29,8 @@ func reloadJwtConfig(oldCfg, newCfg *Config) {
 			logger.String("error", err.Error()),
 		)
 	}
+	// 2b. 同步热更会话型验证器（PHP 契约 token），复用同一实例指针与已注入的 Store
+	reloadSessionJwt(newCfg.Jwt)
 
 	// 3. 合并 HTTP 和 gRPC 的忽略路径列表
 	// 注意：分配新 slice 避免直接 append 到原配置 slice 上引发 data race

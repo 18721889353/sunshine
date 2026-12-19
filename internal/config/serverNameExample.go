@@ -204,6 +204,15 @@ type Logger struct {
 	Routes             []Routes      `yaml:"routes" json:"routes"`
 }
 
+type SessionContract struct {
+	Audience   string `yaml:"audience" json:"audience"`
+	Endpoint   int    `yaml:"endpoint" json:"endpoint"`
+	Issuer     string `yaml:"issuer" json:"issuer"`
+	KeyPrefix  string `yaml:"keyPrefix" json:"keyPrefix"`
+	SessionTTL int    `yaml:"sessionTTL" json:"sessionTTL"`
+	TokenTTL   int    `yaml:"tokenTTL" json:"tokenTTL"`
+}
+
 type EtcdClient struct {
 	AuthTokenTTL         string `yaml:"authTokenTTL" json:"authTokenTTL"`
 	AutoSyncInterval     string `yaml:"autoSyncInterval" json:"autoSyncInterval"`
@@ -485,11 +494,12 @@ type EtcdInfo struct {
 }
 
 type Jwt struct {
-	Expire        int           `yaml:"expire" json:"expire"`
-	IgnoreMethods IgnoreMethods `yaml:"ignoreMethods" json:"ignoreMethods"`
-	Issuer        string        `yaml:"issuer" json:"issuer"`
-	SigningKey    string        `yaml:"signingKey" json:"signingKey"`
-	SigningMethod string        `yaml:"signingMethod" json:"signingMethod"`
+	Expire          int             `yaml:"expire" json:"expire"`
+	IgnoreMethods   IgnoreMethods   `yaml:"ignoreMethods" json:"ignoreMethods"`
+	Issuer          string          `yaml:"issuer" json:"issuer"`
+	SessionContract SessionContract `yaml:"sessionContract" json:"sessionContract"`
+	SigningKey      string          `yaml:"signingKey" json:"signingKey"`
+	SigningMethod   string          `yaml:"signingMethod" json:"signingMethod"`
 }
 
 type Response struct {

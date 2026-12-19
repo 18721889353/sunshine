@@ -358,6 +358,13 @@ jwt:
   signingKey: "sunshine"          # 签名密钥 [热更新]
   signingMethod: "HS256"          # 签名方法 [热更新]
   issuer: "sunshine"              # 签发者 [热更新]
+  sessionContract: # 会话型 token 契约（与 PHP 对齐；PHP 侧变更时改这里，无需改代码）[热更新]
+    endpoint: 10                     # sub 端点编号
+    audience: "coupon:dealer-api"    # aud
+    issuer: "jsrx_st"                # iss
+    tokenTTL: 259200                 # token 有效期（秒）= 3 天
+    sessionTTL: 7200                 # session Redis TTL（秒）
+    keyPrefix: "jsrx_cp"             # session key 前缀
   ignoreMethods: # 忽略JWT验证的方法 [热更新]
     http:
       - "/api/v1/auth/captcha"

@@ -1078,7 +1078,7 @@ func getSubFiles(selectFiles map[string][]string, replaceFiles map[string][]stri
 	//     sunshine config 依据 configs/xxx_cc.yml 用 configFileCcCode 模板生成的, 复制反而会与之重复。
 	configAutoFiles := []string{
 		"nacos.go", "nacos_encrypt.go", "register_helper.go",
-		"pprofAuth.go", "jwt.go",
+		"pprofAuth.go", "jwt.go", "session_jwt.go",
 		"reload_sentinel.go", "reload_jwt.go", "reload_sign.go",
 		"reload_app.go", "reload_database.go", "reload_infra.go",
 		"reload_cron.go", "reload_diff.go",
@@ -1364,7 +1364,7 @@ func SetSelectFiles(dbDriver string, selectFiles map[string][]string) error {
 	dbDriver = strings.ToLower(dbDriver)
 	switch dbDriver {
 	case DBDriverMysql:
-		selectFiles["internal/database"] = []string{"init.go", "redis.go", "mysql.go", "snow.go", "goRabbitmq.go", "es.go"}
+		selectFiles["internal/database"] = []string{"init.go", "redis.go", "mysql.go", "snow.go", "goRabbitmq.go", "es.go", "session_store.go"}
 		selectFiles["internal/consts"] = []string{"constants.go"}
 	default:
 		return errors.New("unsupported db driver: " + dbDriver)

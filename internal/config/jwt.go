@@ -66,3 +66,34 @@ func jwtOptionsFromCfg(j Jwt) []jwt.Option {
 		jwt.WithIssuer(j.Issuer),
 	}
 }
+
+// SessionContractOptions 返回当前配置的会话契约选项，供签发端（service）与验证端共用。
+// 零值字段跳过（不注入对应 With），由框架 DefaultContractConfig 兜底，
+// 这样 PHP 侧调整契约时只改配置即可，无需改代码。
+func SessionContractOptions() []jwt.ContractOption {
+	return contractOptionsFrom(Get().Jwt.SessionContract)
+}
+
+// contractOptionsFrom 将会话契约配置转换为 jwt.ContractOption 列表。
+func contractOptionsFrom(c SessionContract) []jwt.ContractOption {
+	opts := make([]jwt.ContractOption, 0, 6)
+	if c.Endpoint > 0 {
+		opts = append(opts, jwt.WithContractEndpoint(c.Endpoint))
+	}
+	if c.Audience != "" {
+		opts = append(opts, jwt.WithContractAudience(c.Audience))
+	}
+	if c.Issuer != "" {
+		opts = append(opts, jwt.WithContractIssuer(c.Issuer))
+	}
+	if c.TokenTTL > 0 {
+		opts = append(opts, jwt.WithContractTokenTTL(time.Duration(c.TokenTTL)*time.Second))
+	}
+	if c.SessionTTL > 0 {
+		opts = append(opts, jwt.WithContractSessionTTL(time.Duration(c.SessionTTL)*time.Second))
+	}
+	if c.KeyPrefix != "" {
+		opts = append(opts, jwt.WithContractKeyPrefix(c.KeyPrefix))
+	}
+	return opts
+}
